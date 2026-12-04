@@ -3,164 +3,122 @@ import random
 import threading
 import time
 from typing import Callable, Optional
-
 import paho.mqtt.client as mqtt
 
-from contracts import RoverCommand, RoverSource, TelemetryPacket
+from contracts import RoverCommand, RoverTelemetry
+
+TOPIC_TELEMETRY = "roverscan/telemetry"
+TOPIC_COMMAND = "roverscan/command"
 
 
-class SimulatedRoverSource(RoverSource):
-    """Simulador fiel de la FSM del RoverScan (cumple el mismo contrato que el ESP32)."""
+class SimulatedRoverSource:
+    """Fuente simulada para pruebas sin hardware."""
 
     def __init__(self):
         self._running = False
         self._thread: Optional[threading.Thread] = None
-        self._callback: Optional[Callable[[TelemetryPacket], None]] = None
-
-        self._estado = "AVANZANDO"
-        self._angulo = 90
-        self._distancia = 110.0
-        self._umbral = 25
-        self._velocidad = 75
+        self._cb: Optional[Callable[[RoverTelemetry], None]] = None
+        self._state = "AVANZANDO"
+        self._progreso = 0.0
+        self._meta = 150.0
         self._evasiones = 0
-        self._lock = threading.Lock()
+        self._speed = 75
 
-    def mode_name(self) -> str:
-        return "SIMULADO"
-
-    def start(self, on_telemetry: Callable[[TelemetryPacket], None]) -> None:
-        self._callback = on_telemetry
+    def start(self, on_telemetry: Callable[[RoverTelemetry], None]):
+        self._cb = on_telemetry
         self._running = True
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
-    def stop(self) -> None:
+    def stop(self):
         self._running = False
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=1.5)
 
-    def send_command(self, command: RoverCommand) -> None:
-        with self._lock:
-            cmd = command.cmd.upper()
-            if cmd == "STOP":
-                self._estado = "PAUSADO_REMOTO"
-            elif cmd == "RESUME":
-                self._estado = "AVANZANDO"
-                self._angulo = 90
-            elif cmd == "SET_UMBRAL" and command.valor is not None:
-                self._umbral = max(10, min(100, int(command.valor)))
-            elif cmd == "SET_SPEED" and command.valor is not None:
-                self._velocidad = max(30, min(100, int(command.valor)))
-            elif cmd == "SCAN":
-                self._estado = "ESCANEANDO_MANUAL"
+    def send_command(self, cmd: RoverCommand):
+        action = cmd.action.upper()
+        if action == "STOP":
+            self._state = "DETENIDO"
+        elif action == "START":
+            if self._state == "META_ALCANZADA":
+                self._progreso = 0.0
+            self._state = "AVANZANDO"
+        elif action == "SET_GOAL":
+            self._meta = max(20.0, float(cmd.meta_cm))
+            self._progreso = 0.0
+            self._evasiones = 0
+            self._state = "AVANZANDO"
+        elif action == "SET_SPEED":
+            self._speed = cmd.speed_pct
 
-    def _emit(self) -> None:
-        if not self._callback:
-            return
-        pkt = TelemetryPacket(
-            ts=time.time(),
-            modo="SIMULADO",
-            estado=self._estado,
-            angulo=self._angulo,
-            distancia_cm=round(self._distancia, 1),
-            umbral_cm=self._umbral,
-            velocidad=self._velocidad,
-            evasiones=self._evasiones,
-            rssi=random.randint(-62, -52),
-        )
-        self._callback(pkt)
-
-    def _loop(self) -> None:
+    def _loop(self):
         while self._running:
-            with self._lock:
-                estado = self._estado
+            dist = round(random.uniform(18.0, 95.0), 1)
+            if self._state == "AVANZANDO":
+                if dist <= 25.0:
+                    self._state = "EVADIENDO"
+                    self._evasiones += 1
+                else:
+                    self._progreso += 6.0
+                    if self._progreso >= self._meta:
+                        self._progreso = self._meta
+                        self._state = "META_ALCANZADA"
+            elif self._state == "EVADIENDO":
+                self._state = "AVANZANDO"
 
-            if estado == "AVANZANDO":
-                with self._lock:
-                    self._angulo = 90
-                    self._distancia = max(10.0, self._distancia - random.uniform(4.0, 9.0))
-                    if self._distancia <= self._umbral:
-                        self._estado = "ESCANEANDO"
-                    self._emit()
-                time.sleep(0.25)
-
-            elif estado in ("ESCANEANDO", "ESCANEANDO_MANUAL"):
-                for ang in (30, 90, 150):
-                    if not self._running:
-                        return
-                    with self._lock:
-                        self._angulo = ang
-                        self._distancia = random.uniform(18.0, 140.0)
-                        self._emit()
-                    time.sleep(0.35)
-                with self._lock:
-                    self._angulo = 90
-                    if self._estado == "ESCANEANDO_MANUAL":
-                        self._estado = "PAUSADO_REMOTO"
-                    else:
-                        self._evasiones += 1
-                        self._estado = "EVADIENDO"
-                    self._emit()
-
-            elif estado == "EVADIENDO":
-                time.sleep(0.6)
-                with self._lock:
-                    self._distancia = random.uniform(85.0, 150.0)
-                    self._estado = "AVANZANDO"
-                    self._emit()
-
-            else:  # PAUSADO_REMOTO
-                with self._lock:
-                    self._emit()
-                time.sleep(0.4)
+            if self._cb:
+                self._cb(RoverTelemetry(
+                    state=self._state,
+                    distance_cm=dist,
+                    evasiones=self._evasiones,
+                    progreso_cm=round(self._progreso, 1),
+                    meta_cm=round(self._meta, 1),
+                    speed_pct=self._speed,
+                    rssi=-42,
+                    online=True,
+                    mode="SIMULADO",
+                ))
+            time.sleep(0.5)
 
 
-class MqttRoverSource(RoverSource):
-    """Fuente real conectada al ESP32 mediante MQTT."""
+class MqttRoverSource:
+    """Fuente real conectada al ESP32 vía broker MQTT."""
 
-    def __init__(self, broker="broker.hivemq.com", port=1883,
-                 topic_telemetry="roverscan/telemetria",
-                 topic_commands="roverscan/comandos"):
+    def __init__(self, broker: str, port: int = 1883):
         self.broker = broker
         self.port = port
-        self.topic_telemetry = topic_telemetry
-        self.topic_commands = topic_commands
-        self._callback: Optional[Callable[[TelemetryPacket], None]] = None
-
-        # Compatible con paho-mqtt v1 y v2
-        try:
-            self._client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
-        except AttributeError:
-            self._client = mqtt.Client()
-
+        self._cb: Optional[Callable[[RoverTelemetry], None]] = None
+        self._client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
         self._client.on_connect = self._on_connect
         self._client.on_message = self._on_message
 
-    def mode_name(self) -> str:
-        return "REAL"
-
-    def _on_connect(self, client, userdata, flags, reason_code, properties=None):
-        client.subscribe(self.topic_telemetry)
+    def _on_connect(self, client, userdata, flags, reason_code, properties):
+        client.subscribe(TOPIC_TELEMETRY)
 
     def _on_message(self, client, userdata, msg):
-        if not self._callback:
-            return
         try:
-            data = json.loads(msg.payload.decode("utf-8"))
-            data["modo"] = "REAL"
-            self._callback(TelemetryPacket.from_dict(data))
+            data = json.loads(msg.payload.decode())
+            if self._cb:
+                self._cb(RoverTelemetry(
+                    state=str(data.get("state", "DESCONOCIDO")),
+                    distance_cm=float(data.get("distance_cm", 0.0)),
+                    evasiones=int(data.get("evasiones", 0)),
+                    progreso_cm=float(data.get("progreso_cm", 0.0)),
+                    meta_cm=float(data.get("meta_cm", 150.0)),
+                    speed_pct=int(data.get("speed_pct", 75)),
+                    rssi=int(data.get("rssi", -99)),
+                    online=True,
+                    mode="REAL",
+                ))
         except Exception as exc:
-            print("Paquete MQTT inválido:", exc)
+            print("Error parseando telemetría MQTT:", exc)
 
-    def start(self, on_telemetry: Callable[[TelemetryPacket], None]) -> None:
-        self._callback = on_telemetry
-        self._client.connect_async(self.broker, self.port, keepalive=15)
+    def start(self, on_telemetry: Callable[[RoverTelemetry], None]):
+        self._cb = on_telemetry
+        self._client.connect_async(self.broker, self.port, keepalive=30)
         self._client.loop_start()
 
-    def stop(self) -> None:
+    def stop(self):
         self._client.loop_stop()
         self._client.disconnect()
 
-    def send_command(self, command: RoverCommand) -> None:
-        payload = json.dumps(command.to_dict())
-        self._client.publish(self.topic_commands, payload)
+    def send_command(self, cmd: RoverCommand):
+        self._client.publish(TOPIC_COMMAND, json.dumps(cmd.to_dict()))

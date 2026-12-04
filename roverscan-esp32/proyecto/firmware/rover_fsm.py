@@ -1,8 +1,9 @@
 import time
+import config
 
 
 class RoverFSM:
-    """Máquina de estados local para navegación y evasión autónoma."""
+    """Máquina de estados local para navegación hacia una meta con rodeo de obstáculos."""
 
     def __init__(self, motors, sensor, servo, led, umbral_cm=25, speed_pct=75,
                  scan_angles=(30, 90, 150)):
@@ -19,118 +20,126 @@ class RoverFSM:
         self.last_distance = 100.0
         self.evasiones = 0
 
-        self._scan_idx = 0
-        self._scan_results = {}
-        self._action_until = 0
-        self._evade_phase = 0
-        self._turn_dir = "LEFT"
+        # Control de meta (odometría por tiempo)
+        self.meta_cm = config.DEFAULT_GOAL_CM
+        self.progreso_cm = 0.0
+        self._last_step_ms = time.ticks_ms()
 
-    def apply_command(self, cmd_dict):
-        cmd = cmd_dict.get("cmd", "").upper()
-        valor = cmd_dict.get("valor")
+        self.servo.set_angle(90)
 
-        if cmd == "STOP":
-            self.state = "PAUSADO_REMOTO"
-            self.motors.stop()
-            self.led.value(1)
-        elif cmd == "RESUME":
-            self.servo.move(90)
-            self.state = "AVANZANDO"
-            self.led.value(0)
-        elif cmd == "SET_UMBRAL" and valor is not None:
-            self.umbral_cm = max(10, min(100, int(valor)))
-        elif cmd == "SET_SPEED" and valor is not None:
-            self.speed_pct = max(30, min(100, int(valor)))
-        elif cmd == "SCAN":
-            self._start_scan(manual=True)
+    def _scan_and_choose_side(self):
+        """Escanea derecha (30°) e izquierda (150°) y devuelve 'LEFT' o 'RIGHT'."""
+        self.servo.set_angle(30)
+        time.sleep_ms(350)
+        dist_right = self.sensor.distance_cm()
 
-    def _start_scan(self, manual=False):
+        self.servo.set_angle(150)
+        time.sleep_ms(400)
+        dist_left = self.sensor.distance_cm()
+
+        self.servo.set_angle(90)
+        time.sleep_ms(250)
+
+        return "LEFT" if dist_left >= dist_right else "RIGHT"
+
+    def _execute_detour(self, side):
+        """Maniobra de rodeo: gira 90°, libra el obstáculo y vuelve paralelo a la ruta."""
+        if side == "LEFT":
+            self.motors.turn_left(self.speed_pct)
+            time.sleep_ms(config.TURN_90_MS)
+            self.motors.forward(self.speed_pct)
+            time.sleep_ms(config.DODGE_SIDE_MS)
+            self.motors.turn_right(self.speed_pct)
+            time.sleep_ms(config.TURN_90_MS)
+        else:
+            self.motors.turn_right(self.speed_pct)
+            time.sleep_ms(config.TURN_90_MS)
+            self.motors.forward(self.speed_pct)
+            time.sleep_ms(config.DODGE_SIDE_MS)
+            self.motors.turn_left(self.speed_pct)
+            time.sleep_ms(config.TURN_90_MS)
+
         self.motors.stop()
-        self.led.value(1)
-        self.state = "ESCANEANDO_MANUAL" if manual else "ESCANEANDO"
-        self._scan_idx = 0
-        self._scan_results = {}
-        self.servo.move(self.scan_angles[0])
-        self._action_until = time.ticks_add(time.ticks_ms(), 320)
 
     def step(self):
-        """Ejecuta un ciclo corto de control. Retorna True si hay nueva lectura relevante."""
+        """Ejecuta un ciclo de control. Devuelve True si ocurrió un evento importante."""
         now = time.ticks_ms()
+        dt_s = time.ticks_diff(now, self._last_step_ms) / 1000.0
+        self._last_step_ms = now
 
-        if self.state == "PAUSADO_REMOTO":
+        # 1. Estados detenidos (pausa manual o meta alcanzada)
+        if self.state == "DETENIDO":
             self.motors.stop()
-            return False
-
-        if self.state == "AVANZANDO":
-            self.last_distance = self.sensor.read_cm()
-            if self.last_distance <= self.umbral_cm:
-                self._start_scan(manual=False)
-                return True
             self.led.value(0)
-            self.motors.forward(self.speed_pct)
             return False
 
-        if self.state in ("ESCANEANDO", "ESCANEANDO_MANUAL"):
-            if time.ticks_diff(now, self._action_until) < 0:
-                return False
-
-            angle = self.scan_angles[self._scan_idx]
-            dist = self.sensor.read_cm()
-            self.last_distance = dist
-            self._scan_results[angle] = dist
-            self._scan_idx += 1
-
-            if self._scan_idx < len(self.scan_angles):
-                self.servo.move(self.scan_angles[self._scan_idx])
-                self._action_until = time.ticks_add(now, 320)
-                return True
-
-            # Fin del barrido: regresar al centro y decidir
-            self.servo.move(90)
-            if self.state == "ESCANEANDO_MANUAL":
-                self.state = "PAUSADO_REMOTO"
-                return True
-
-            dist_right = self._scan_results.get(self.scan_angles[0], 0)
-            dist_left = self._scan_results.get(self.scan_angles[-1], 0)
-            self._turn_dir = "LEFT" if dist_left >= dist_right else "RIGHT"
-
-            self.evasiones += 1
-            self.state = "EVADIENDO"
-            self._evade_phase = 0
-            self.motors.backward(self.speed_pct)
-            self._action_until = time.ticks_add(now, 350)
-            return True
-
-        if self.state == "EVADIENDO":
-            if time.ticks_diff(now, self._action_until) < 0:
-                return False
-
-            if self._evade_phase == 0:
-                self._evade_phase = 1
-                if self._turn_dir == "LEFT":
-                    self.motors.turn_left(self.speed_pct)
-                else:
-                    self.motors.turn_right(self.speed_pct)
-                self._action_until = time.ticks_add(now, 450)
-                return False
-
+        if self.state == "META_ALCANZADA":
             self.motors.stop()
+            self.led.value(1)
+            return False
+
+        # 2. Lectura de distancia frontal
+        self.last_distance = self.sensor.distance_cm()
+
+        # 3. Detección y rodeo de obstáculo
+        if self.last_distance <= self.umbral_cm:
+            self.state = "EVADIENDO"
+            self.motors.stop()
+            self.led.value(1)
+            self.evasiones += 1
+
+            side = self._scan_and_choose_side()
+            self._execute_detour(side)
+
             self.led.value(0)
             self.state = "AVANZANDO"
+            self._last_step_ms = time.ticks_ms()  # No contar tiempo de giro como avance
+            return True
+
+        # 4. Avance hacia la meta
+        self.state = "AVANZANDO"
+        self.led.value(0)
+        self.motors.forward(self.speed_pct)
+
+        self.progreso_cm += config.SPEED_CM_PER_SEC * dt_s
+        if self.progreso_cm >= self.meta_cm:
+            self.progreso_cm = self.meta_cm
+            self.state = "META_ALCANZADA"
+            self.motors.stop()
+            self.led.value(1)
             return True
 
         return False
 
-    def telemetry_dict(self, rssi=-100):
+    def apply_command(self, data):
+        """Procesa comandos recibidos desde el Dashboard vía MQTT."""
+        action = data.get("action", "").upper()
+
+        if action == "STOP":
+            self.state = "DETENIDO"
+            self.motors.stop()
+        elif action == "START":
+            if self.state == "META_ALCANZADA":
+                self.progreso_cm = 0.0
+            self.state = "AVANZANDO"
+            self._last_step_ms = time.ticks_ms()
+        elif action == "SET_GOAL":
+            nueva_meta = float(data.get("meta_cm", config.DEFAULT_GOAL_CM))
+            self.meta_cm = max(20.0, nueva_meta)
+            self.progreso_cm = 0.0
+            self.evasiones = 0
+            self.state = "AVANZANDO"
+            self._last_step_ms = time.ticks_ms()
+        elif action == "SET_SPEED":
+            self.speed_pct = max(30, min(100, int(data.get("speed_pct", 75))))
+
+    def telemetry_dict(self, rssi=-99):
         return {
-            "ts": time.ticks_ms(),
-            "modo": "REAL",
-            "estado": self.state,
-            "angulo": self.servo.angle,
-            "distancia_cm": self.last_distance,
-            "umbral_cm": self.umbral_cm,
-            "velocidad": self.speed_pct,
+            "state": self.state,
+            "distance_cm": round(self.last_distance, 1),
             "evasiones": self.evasiones,
+            "progreso_cm": round(self.progreso_cm, 1),
+            "meta_cm": round(self.meta_cm, 1),
+            "speed_pct": self.speed_pct,
             "rssi": rssi,
         }

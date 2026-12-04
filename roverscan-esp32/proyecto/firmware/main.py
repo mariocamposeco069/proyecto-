@@ -29,76 +29,78 @@ class ResilientMQTT:
 
     def ensure_connection(self):
         now = time.ticks_ms()
+
         if not self.wlan.isconnected():
             self.connected = False
-            if time.ticks_diff(now, self._last_attempt) > 5000:
+            if time.ticks_diff(now, self._last_attempt) > 10000:
                 self._last_attempt = now
                 try:
+                    self.wlan.active(False)
+                    time.sleep_ms(200)
+                    self.wlan.active(True)
                     self.wlan.connect(config.WIFI_SSID, config.WIFI_PASS)
-                except Exception:
-                    pass
+                    print("Conectando WiFi a:", config.WIFI_SSID)
+                except Exception as exc:
+                    print("Error WiFi:", exc)
             return
 
-        if not self.connected and time.ticks_diff(now, self._last_attempt) > 4000:
+        if not self.connected and time.ticks_diff(now, self._last_attempt) > 5000:
             self._last_attempt = now
             try:
                 self.client = MQTTClient(
                     config.CLIENT_ID,
                     config.MQTT_BROKER,
                     port=config.MQTT_PORT,
-                    keepalive=15,
+                    keepalive=30,
                 )
                 self.client.set_callback(self._mqtt_cb)
                 self.client.connect()
-                self.client.subscribe(config.TOPIC_COMMANDS)
+                self.client.subscribe(config.TOPIC_COMMAND)
                 self.connected = True
-                print("MQTT conectado")
+                print("MQTT conectado | IP:", self.wlan.ifconfig()[0])
             except Exception as exc:
                 self.connected = False
-                print("Sin MQTT (modo autónomo local):", exc)
+                print("Error MQTT:", exc)
 
     def poll(self):
-        if not self.connected:
-            return
-        try:
-            self.client.check_msg()
-        except Exception:
-            self.connected = False
+        if self.connected and self.client:
+            try:
+                self.client.check_msg()
+            except Exception:
+                self.connected = False
 
     def publish(self, payload_dict):
-        if not self.connected:
-            return
-        try:
-            self.client.publish(config.TOPIC_TELEMETRY, json.dumps(payload_dict))
-        except Exception:
-            self.connected = False
+        if self.connected and self.client:
+            try:
+                self.client.publish(config.TOPIC_TELEMETRY, json.dumps(payload_dict))
+            except Exception:
+                self.connected = False
 
     def get_rssi(self):
         if self.wlan.isconnected():
             try:
                 return self.wlan.status("rssi")
             except Exception:
-                pass
-        return -100
+                return -99
+        return -99
 
 
 def run():
     motors = L293DShield(
-        config.PIN_LATCH, config.PIN_CLK, config.PIN_DATA, config.PIN_ENABLE,
-        config.PIN_PWM_LEFT, config.PIN_PWM_RIGHT,
-        config.INVERT_LEFT, config.INVERT_RIGHT,
+        latch_pin=config.PIN_LATCH,
+        clk_pin=config.PIN_CLK,
+        data_pin=config.PIN_DATA,
+        enable_pin=config.PIN_ENABLE,
+        pwm_left_pin=config.PIN_PWM_LEFT,
+        pwm_right_pin=config.PIN_PWM_RIGHT,
+        invert_left=config.INVERT_LEFT,
+        invert_right=config.INVERT_RIGHT,
     )
     sensor = UltrasonicHCSR04(config.PIN_TRIG, config.PIN_ECHO)
     servo = ServoSG90(config.PIN_SERVO)
     led = Pin(config.PIN_LED, Pin.OUT, value=0)
 
-    rover = RoverFSM(
-        motors, sensor, servo, led,
-        umbral_cm=config.DEFAULT_UMBRAL_CM,
-        speed_pct=config.DEFAULT_SPEED_PCT,
-        scan_angles=config.SCAN_ANGLES,
-    )
-
+    rover = RoverFSM(motors, sensor, servo, led)
     net = ResilientMQTT(on_command=rover.apply_command)
     last_pub = 0
 
