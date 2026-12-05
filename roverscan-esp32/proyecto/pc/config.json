@@ -1,0 +1,8 @@
+{
+  "modo": "simulado",
+  "broker": "broker.hivemq.com",
+  "puerto": 1883,
+  "meta_cm": 150.0,
+  "umbral_alarma_cm": 25.0,
+  "timeout_s": 3.5
+}

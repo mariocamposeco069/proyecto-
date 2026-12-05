@@ -30,3 +30,4 @@ DEFAULT_GOAL_CM = 150.0   # Meta por defecto (1.5 metros)
 SPEED_CM_PER_SEC = 25.0   # Mide cuánto avanza en 1 s sobre el piso y ajusta este valor
 TURN_90_MS = 450          # Tiempo en ms para girar ~90 grados
 DODGE_SIDE_MS = 600       # Tiempo en ms para librar el ancho del obstáculo
+DODGE_PASS_MS = 850       # Tiempo en ms para rebasar el largo del obstáculo
