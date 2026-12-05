@@ -5,7 +5,7 @@ from machine import Pin
 from umqtt.simple import MQTTClient
 
 import config
-from drivers import L293DShield, UltrasonicHCSR04, ServoSG90
+from drivers import L298NDriver, UltrasonicHCSR04, ServoSG90
 from rover_fsm import RoverFSM
 
 
@@ -86,16 +86,10 @@ class ResilientMQTT:
 
 
 def run():
-    motors = L293DShield(
-        latch_pin=config.PIN_LATCH,
-        clk_pin=config.PIN_CLK,
-        data_pin=config.PIN_DATA,
-        enable_pin=config.PIN_ENABLE,
-        pwm_left_pin=config.PIN_PWM_LEFT,
-        pwm_right_pin=config.PIN_PWM_RIGHT,
-        invert_left=config.INVERT_LEFT,
-        invert_right=config.INVERT_RIGHT,
-    )
+    motors = L298NDriver(
+    config.PIN_ENA, config.PIN_IN1, config.PIN_IN2,
+    config.PIN_IN3, config.PIN_IN4, config.PIN_ENB,
+)
     sensor = UltrasonicHCSR04(config.PIN_TRIG, config.PIN_ECHO)
     servo = ServoSG90(config.PIN_SERVO)
     led = Pin(config.PIN_LED, Pin.OUT, value=0)
