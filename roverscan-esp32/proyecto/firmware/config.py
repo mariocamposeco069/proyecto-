@@ -27,3 +27,5 @@ SPEED_CM_PER_SEC = 22.0   # Calibrar midiendo cuánto avanza en 1 s
 TURN_90_MS = 450          # Calibrar para giro de 90°
 DODGE_SIDE_MS = 700       # Tiempo saliendo hacia el costado
 DODGE_PASS_MS = 850       # Tiempo rebasando el obstáculo
+SIDE_CLEAR_CM = 45.0     # Distancia lateral mayor a esto = obstáculo terminado
+DODGE_MARGIN_MS = 500    # Avance extra tras librar el obstáculo para no rozar con la parte trasera
