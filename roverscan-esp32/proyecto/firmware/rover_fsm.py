@@ -3,21 +3,21 @@ import config
 
 
 class RoverFSM:
-    """Máquina de estados del rover con rebase dinámico usando el servo lateral."""
+    """Maquina de estados del rover con rebase dinamico usando el servo lateral."""
 
-    def __init__(self, motors, sensor, servo, led, umbral_cm=25, speed_pct=90,
-                 scan_angles=(30, 90, 150)):
+    def __init__(self, motors, sensor, servo, led, umbral_cm=None, speed_pct=None,
+                 scan_angles=None):
         self.motors = motors
         self.sensor = sensor
         self.servo = servo
         self.led = led
 
-        self.umbral_cm = umbral_cm
-        self.speed_pct = speed_pct
-        self.scan_angles = scan_angles  # (derecha, centro, izquierda)
+        self.umbral_cm = umbral_cm if umbral_cm is not None else getattr(config, "UMBRAL_CM", 25.0)
+        self.speed_pct = speed_pct if speed_pct is not None else getattr(config, "DEFAULT_SPEED_PCT", 90)
+        self.scan_angles = scan_angles if scan_angles is not None else getattr(config, "SCAN_ANGLES", (30, 90, 150))
         self.side_clear_cm = getattr(config, "SIDE_CLEAR_CM", 45.0)
 
-        self._reiniciar_mision(config.DEFAULT_GOAL_CM)
+        self._reiniciar_mision(getattr(config, "DEFAULT_GOAL_CM", 150.0))
 
     def _reiniciar_mision(self, meta_cm):
         self.meta_cm = max(20.0, float(meta_cm))
@@ -77,22 +77,22 @@ class RoverFSM:
         if lado == "LEFT":
             self._dir_x = -1.0
             g1, g2 = "IZQ", "DER"
-            self._ang_pared = ang_der   # Salimos a la izquierda: la pared queda a la derecha
+            self._ang_pared = ang_der
         else:
             self._dir_x = 1.0
             g1, g2 = "DER", "IZQ"
-            self._ang_pared = ang_izq   # Salimos a la derecha: la pared queda a la izquierda
+            self._ang_pared = ang_izq
 
-        t_giro = config.TURN_90_MS
-        t_lado = config.DODGE_SIDE_MS
+        t_giro = getattr(config, "TURN_90_MS", 450)
+        t_lado = getattr(config, "DODGE_SIDE_MS", 700)
         t_margen = getattr(config, "DODGE_MARGIN_MS", 500)
 
         self._pasos = [
             (g1, t_giro),
             ("SALIR", t_lado),
             (g2, t_giro),
-            ("REBASAR", 0),          # Duración dinámica controlada por el HC-SR04 lateral
-            ("MARGEN", t_margen),    # Avance extra para librar las llantas traseras
+            ("REBASAR", 0),
+            ("MARGEN", t_margen),
             (g2, t_giro),
             ("REGRESAR", t_lado),
             (g1, t_giro),
@@ -101,7 +101,7 @@ class RoverFSM:
 
     def _ejecutar_rodeo(self, now, dt_s):
         accion, duracion = self._pasos[0]
-        avance = config.SPEED_CM_PER_SEC * dt_s
+        avance = getattr(config, "SPEED_CM_PER_SEC", 25.0) * dt_s
         terminado = False
 
         if accion == "REBASAR":
@@ -111,7 +111,6 @@ class RoverFSM:
             if self.progreso_cm >= self.meta_cm:
                 return self._alcanzar_meta()
 
-            # Espera 350 ms a que termine de girar el servo y lee cada 60 ms
             if (time.ticks_diff(now, self._t_paso) >= 350
                     and time.ticks_diff(now, self._t_sonar) >= 60):
                 self._t_sonar = now
@@ -121,7 +120,6 @@ class RoverFSM:
                 else:
                     self._libres = 0
             terminado = self._libres >= 3
-
         else:
             terminado = time.ticks_diff(now, self._t_paso) >= duracion
             if accion == "IZQ":
@@ -184,7 +182,7 @@ class RoverFSM:
             return True
 
         self.motors.forward(self.speed_pct)
-        self.progreso_cm += config.SPEED_CM_PER_SEC * dt_s
+        self.progreso_cm += getattr(config, "SPEED_CM_PER_SEC", 25.0) * dt_s
         if self.progreso_cm >= self.meta_cm:
             return self._alcanzar_meta()
         return False
@@ -204,7 +202,7 @@ class RoverFSM:
                 self._t_prev = now
                 self._libres = 0
         elif action == "SET_GOAL":
-            self._reiniciar_mision(data.get("meta_cm", config.DEFAULT_GOAL_CM))
+            self._reiniciar_mision(data.get("meta_cm", getattr(config, "DEFAULT_GOAL_CM", 150.0)))
         elif action == "SET_SPEED":
             self.speed_pct = max(30, min(100, int(data.get("speed_pct", 90))))
 
@@ -222,8 +220,3 @@ class RoverFSM:
             "speed_pct": self.speed_pct,
             "rssi": rssi,
         }
-
-    def __str__(self):
-        return "RoverFSM(estado={}, pos=({:.1f},{:.1f})/{:.0f}cm)".format(
-            self.state, self.x_cm, self.progreso_cm, self.meta_cm
-        )
