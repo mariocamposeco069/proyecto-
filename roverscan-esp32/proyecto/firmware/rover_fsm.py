@@ -1,26 +1,63 @@
+import math
 import time
 import config
+from config import CommandPayloadError, HardwareConfigError
+from drivers import DistanceSensor
 
 
 class RoverFSM:
-    """Maquina de estados del rover con rebase dinamico usando el servo lateral."""
+    """Maquina de estados con barrido polar, filtro de huecos y rodeo dinamico 90 deg."""
 
-    def __init__(self, motors, sensor, servo, led, umbral_cm=None, speed_pct=None,
-                 scan_angles=None):
+    def __init__(self, motors, sensor, servo, led):
+        if not isinstance(sensor, DistanceSensor):
+            raise HardwareConfigError("sensor debe heredar de DistanceSensor")
         self.motors = motors
         self.sensor = sensor
         self.servo = servo
         self.led = led
+        self._speed_pct = config.DEFAULT_SPEED_PCT
+        self._meta_cm = float(config.DEFAULT_GOAL_CM)
+        self._reset(config.DEFAULT_GOAL_CM)
 
-        self.umbral_cm = umbral_cm if umbral_cm is not None else getattr(config, "UMBRAL_CM", 25.0)
-        self.speed_pct = speed_pct if speed_pct is not None else getattr(config, "DEFAULT_SPEED_PCT", 90)
-        self.scan_angles = scan_angles if scan_angles is not None else getattr(config, "SCAN_ANGLES", (30, 90, 150))
-        self.side_clear_cm = getattr(config, "SIDE_CLEAR_CM", 45.0)
+    @property
+    def speed_pct(self):
+        return self._speed_pct
 
-        self._reiniciar_mision(getattr(config, "DEFAULT_GOAL_CM", 150.0))
+    @speed_pct.setter
+    def speed_pct(self, value):
+        try:
+            val = int(value)
+        except (ValueError, TypeError):
+            raise CommandPayloadError("Velocidad no numerica: {}".format(value))
+        if not (30 <= val <= 100):
+            raise CommandPayloadError("Velocidad fuera de 30-100: {}".format(val))
+        self._speed_pct = val
 
-    def _reiniciar_mision(self, meta_cm):
-        self.meta_cm = max(20.0, float(meta_cm))
+    @property
+    def meta_cm(self):
+        return self._meta_cm
+
+    @meta_cm.setter
+    def meta_cm(self, value):
+        try:
+            val = float(value)
+        except (ValueError, TypeError):
+            raise CommandPayloadError("Meta no numerica: {}".format(value))
+        if not (20.0 <= val <= 1000.0):
+            raise CommandPayloadError("Meta fuera de 20-1000 cm: {}".format(val))
+        self._meta_cm = val
+
+    @property
+    def proximity_alarm(self):
+        return self.last_distance <= config.UMBRAL_CM
+
+    def __str__(self):
+        return "RoverFSM[{} | {:.1f}/{:.1f}cm | dist={:.1f}cm | ev={}]".format(
+            self.state, self.progreso_cm, self._meta_cm, self.last_distance, self.evasiones
+        )
+
+    def _reset(self, meta_cm):
+        self.meta_cm = meta_cm
         self.state = "AVANZANDO"
         self.last_distance = 100.0
         self.evasiones = 0
@@ -29,130 +66,186 @@ class RoverFSM:
         self.heading_deg = 0.0
         self.obs_x = None
         self.obs_y = None
-
         self._pasos = []
         self._dir_x = -1.0
-        self._ang_pared = self.scan_angles[0]
+        self._ang_pared = config.WALL_ANGLES[0]
         self._libres = 0
-        now = time.ticks_ms()
-        self._t_paso = now
-        self._t_prev = now
-        self._t_sonar = now
-        self.servo.set_angle(self.scan_angles[1])
+        self._hits = 0
+        self._vio_caja = False
+        self._t_salir_ms = 0.0
+        self._t_paso = self._t_prev = self._t_sonar = time.ticks_ms()
+        self.servo.angle = config.SCAN_ANGLES[1]
+        self.led.on = False
 
-    def _alcanzar_meta(self):
-        self.progreso_cm = self.meta_cm
+    def _meta(self):
+        self.progreso_cm = self._meta_cm
         self._pasos = []
         self.state = "META_ALCANZADA"
         self.motors.stop()
-        self.servo.set_angle(self.scan_angles[1])
-        self.led.value(1)
+        self.servo.angle = config.SCAN_ANGLES[1]
+        self.led.on = True
         return True
 
-    def _escanear_lado(self):
-        ang_der, ang_centro, ang_izq = self.scan_angles
-        self.servo.set_angle(ang_der)
-        time.sleep_ms(320)
-        der = self.sensor.distance_cm()
+    def _escanear(self):
+        invertido = config.SCAN_ANGLES[0] > config.SCAN_ANGLES[2]
+        step = max(5, int(config.SCAN_STEP_DEG))
+        lecturas = []
 
-        self.servo.set_angle(ang_izq)
-        time.sleep_ms(380)
-        izq = self.sensor.distance_cm()
+        self.servo.angle = 10
+        time.sleep_ms(260)
+        for ang in range(10, 171, step):
+            self.servo.angle = ang
+            time.sleep_ms(45)
+            rel = (ang - 90) if invertido else (90 - ang)
+            lecturas.append((rel, self.sensor.distance_cm(3)))
 
-        self.servo.set_angle(ang_centro)
-        time.sleep_ms(220)
-        return "LEFT" if izq >= der else "RIGHT"
+        self.servo.angle = config.SCAN_ANGLES[1]
+        time.sleep_ms(200)
 
-    def _iniciar_paso(self, now):
-        self._t_paso = now
+        grupos, ini = [], None
+        for i, (_, d) in enumerate(lecturas):
+            if d >= config.GAP_FREE_CM:
+                if ini is None:
+                    ini = i
+            elif ini is not None:
+                grupos.append((ini, i - 1))
+                ini = None
+        if ini is not None:
+            grupos.append((ini, len(lecturas) - 1))
+
+        candidatos, n_tot = [], len(lecturas)
+        for a, b in grupos:
+            n = b - a + 1
+            centro = (lecturas[a][0] + lecturas[b][0]) / 2.0
+            avg_d = sum(lecturas[k][1] for k in range(a, b + 1)) / n
+            span = n * step
+            if a == 0 or b == n_tot - 1:
+                if n < 2:
+                    continue
+                if a == 0 and b == n_tot - 1:
+                    ancho = 200.0
+                else:
+                    d_ref = lecturas[b + 1][1] if a == 0 else lecturas[a - 1][1]
+                    ancho = max(100.0, 2.0 * d_ref * math.sin(math.radians(span / 2.0)))
+            else:
+                r_ref = min(lecturas[a - 1][1], lecturas[b + 1][1])
+                ancho = 2.0 * r_ref * math.sin(math.radians(span / 2.0))
+                if ancho < config.MIN_GAP_CM:
+                    print("Hueco descartado:", round(centro), "deg,", round(ancho, 1), "cm")
+                    continue
+            score = min(ancho, 90.0) + avg_d * 0.25 - abs(centro) * 1.4
+            candidatos.append((score, centro, ancho))
+
+        if not candidatos:
+            s_izq = sum(d for r, d in lecturas if r < 0)
+            s_der = sum(d for r, d in lecturas if r > 0)
+            return "LEFT" if s_izq >= s_der else "RIGHT"
+
+        candidatos.sort(key=lambda x: x[0], reverse=True)
+        _, centro, ancho = candidatos[0]
+        lado = "LEFT" if centro <= 0 else "RIGHT"
+        print("Ruta elegida:", lado, round(centro), "deg,", round(ancho, 1), "cm")
+        return lado
+
+    def _iniciar_paso(self):
         self._libres = 0
-        accion = self._pasos[0][0]
-        if accion == "REBASAR":
-            self.servo.set_angle(self._ang_pared)
-        elif accion == "MARGEN":
-            self.servo.set_angle(self.scan_angles[1])
+        self._vio_caja = False
+        acc = self._pasos[0][0]
+        if acc in ("PAUSA", "PAUSA_PARED"):
+            self.motors.stop()
+        if acc in ("PAUSA_PARED", "SALIR_MEDIR", "REBASAR"):
+            self.servo.angle = self._ang_pared
+        elif acc == "MARGEN":
+            self.servo.angle = config.SCAN_ANGLES[1]
+        self._t_paso = self._t_sonar = time.ticks_ms()
 
     def _planear_rodeo(self, lado):
-        ang_der, _, ang_izq = self.scan_angles
+        p = config.STEP_PAUSE_MS
+        self._t_salir_ms = 0.0
         if lado == "LEFT":
             self._dir_x = -1.0
-            g1, g2 = "IZQ", "DER"
-            self._ang_pared = ang_der
+            g1, t1 = "IZQ", config.TURN_LEFT_90_MS
+            g2, t2 = "DER", config.TURN_RIGHT_90_MS
+            self._ang_pared = config.WALL_ANGLES[0]
         else:
             self._dir_x = 1.0
-            g1, g2 = "DER", "IZQ"
-            self._ang_pared = ang_izq
-
-        t_giro = getattr(config, "TURN_90_MS", 450)
-        t_lado = getattr(config, "DODGE_SIDE_MS", 700)
-        t_margen = getattr(config, "DODGE_MARGIN_MS", 500)
+            g1, t1 = "DER", config.TURN_RIGHT_90_MS
+            g2, t2 = "IZQ", config.TURN_LEFT_90_MS
+            self._ang_pared = config.WALL_ANGLES[1]
 
         self._pasos = [
-            (g1, t_giro),
-            ("SALIR", t_lado),
-            (g2, t_giro),
-            ("REBASAR", 0),
-            ("MARGEN", t_margen),
-            (g2, t_giro),
-            ("REGRESAR", t_lado),
-            (g1, t_giro),
+            (g1, t1), ("PAUSA_PARED", max(p, 280)),
+            ("SALIR_MEDIR", config.MAX_WIDTH_SCAN_MS),
+            ("SALIR_MARGEN", config.DODGE_WIDTH_MARGIN_MS), ("PAUSA", p),
+            (g2, t2), ("PAUSA", p),
+            ("REBASAR", 0), ("MARGEN", config.DODGE_MARGIN_MS), ("PAUSA", p),
+            (g2, t2), ("PAUSA", p), ("REGRESAR", 0), ("PAUSA", p),
+            (g1, t1), ("PAUSA", p),
         ]
-        self._iniciar_paso(time.ticks_ms())
+        self._iniciar_paso()
 
-    def _ejecutar_rodeo(self, now, dt_s):
-        accion, duracion = self._pasos[0]
-        avance = getattr(config, "SPEED_CM_PER_SEC", 25.0) * dt_s
-        terminado = False
+    def _ejecutar_paso(self, now, dt_s):
+        acc, dur = self._pasos[0]
+        av = config.SPEED_CM_PER_SEC * dt_s
+        elapsed = time.ticks_diff(now, self._t_paso)
+        done = False
 
-        if accion == "REBASAR":
-            self.heading_deg = 0.0
-            self.motors.forward(self.speed_pct)
-            self.progreso_cm += avance
-            if self.progreso_cm >= self.meta_cm:
-                return self._alcanzar_meta()
-
-            if (time.ticks_diff(now, self._t_paso) >= 350
-                    and time.ticks_diff(now, self._t_sonar) >= 60):
+        if acc in ("SALIR_MEDIR", "SALIR_MARGEN"):
+            self.heading_deg = self._dir_x * 90.0
+            self.motors.forward(self._speed_pct)
+            self.x_cm += self._dir_x * av
+            self._t_salir_ms += dt_s * 1000.0
+            if acc == "SALIR_MEDIR" and time.ticks_diff(now, self._t_sonar) >= 45:
                 self._t_sonar = now
-                self.last_distance = self.sensor.distance_cm()
-                if self.last_distance > self.side_clear_cm:
-                    self._libres += 1
-                else:
-                    self._libres = 0
-            terminado = self._libres >= 3
-        else:
-            terminado = time.ticks_diff(now, self._t_paso) >= duracion
-            if accion == "IZQ":
-                self.motors.turn_left(self.speed_pct)
-            elif accion == "DER":
-                self.motors.turn_right(self.speed_pct)
-            elif accion == "SALIR":
-                self.heading_deg = self._dir_x * 90.0
-                self.motors.forward(self.speed_pct)
-                self.x_cm += self._dir_x * avance
-            elif accion == "MARGEN":
-                self.heading_deg = 0.0
-                self.motors.forward(self.speed_pct)
-                self.progreso_cm += avance
-                if self.progreso_cm >= self.meta_cm:
-                    return self._alcanzar_meta()
-            elif accion == "REGRESAR":
-                self.heading_deg = -self._dir_x * 90.0
-                self.motors.forward(self.speed_pct)
-                self.x_cm -= self._dir_x * avance
-                if (self._dir_x < 0 and self.x_cm >= 0) or (self._dir_x > 0 and self.x_cm <= 0):
-                    terminado = True
+                self.last_distance = self.sensor.distance_cm(1)
+                self._libres = self._libres + 1 if self.last_distance > config.FRONT_CLEAR_CM else 0
+            done = elapsed >= dur or (acc == "SALIR_MEDIR" and self._libres >= 2)
 
-        if terminado:
-            if accion == "REGRESAR":
+        elif acc == "REBASAR":
+            self.heading_deg = 0.0
+            self.motors.forward(self._speed_pct)
+            self.progreso_cm += av
+            if self.progreso_cm >= self._meta_cm:
+                return self._meta()
+            if elapsed >= 250 and time.ticks_diff(now, self._t_sonar) >= 55:
+                self._t_sonar = now
+                self.last_distance = self.sensor.distance_cm(1)
+                if not self._vio_caja:
+                    if self.last_distance <= config.SIDE_CLEAR_CM:
+                        self._vio_caja, self._libres = True, 0
+                else:
+                    self._libres = self._libres + 1 if self.last_distance > config.SIDE_CLEAR_CM else 0
+            done = (self._vio_caja and self._libres >= 3) or (not self._vio_caja and elapsed >= 1300)
+
+        elif acc == "REGRESAR":
+            self.heading_deg = -self._dir_x * 90.0
+            self.motors.forward(self._speed_pct)
+            self.x_cm -= self._dir_x * av
+            done = elapsed >= int(self._t_salir_ms * config.RETURN_TIME_RATIO)
+
+        else:
+            done = elapsed >= dur
+            if acc == "IZQ":
+                self.motors.turn_left(self._speed_pct)
+            elif acc == "DER":
+                self.motors.turn_right(self._speed_pct)
+            elif acc == "MARGEN":
+                self.heading_deg = 0.0
+                self.motors.forward(self._speed_pct)
+                self.progreso_cm += av
+                if self.progreso_cm >= self._meta_cm:
+                    return self._meta()
+
+        if done:
+            if acc == "REGRESAR":
                 self.x_cm = 0.0
             self._pasos.pop(0)
             if self._pasos:
-                self._iniciar_paso(now)
+                self._iniciar_paso()
             else:
                 self.heading_deg = 0.0
                 self.state = "AVANZANDO"
-                self.led.value(0)
+                self.led.on = False
                 return True
         return False
 
@@ -163,50 +256,61 @@ class RoverFSM:
 
         if self.state in ("DETENIDO", "META_ALCANZADA"):
             self.motors.stop()
-            self.led.value(1 if self.state == "META_ALCANZADA" else 0)
+            self.led.on = (self.state == "META_ALCANZADA")
             return False
 
         if self._pasos:
-            return self._ejecutar_rodeo(now, dt_s)
+            return self._ejecutar_paso(now, dt_s)
 
-        self.last_distance = self.sensor.distance_cm()
-        if self.last_distance <= self.umbral_cm:
+        self.last_distance = self.sensor.distance_cm(1)
+        self._hits = self._hits + 1 if self.proximity_alarm else 0
+        if self._hits >= 2:
+            self._hits = 0
             self.motors.stop()
             self.state = "EVADIENDO"
-            self.led.value(1)
+            self.led.on = True
             self.evasiones += 1
             self.obs_x = round(self.x_cm, 1)
             self.obs_y = round(self.progreso_cm + self.last_distance, 1)
-            self._planear_rodeo(self._escanear_lado())
+            self._planear_rodeo(self._escanear())
             self._t_prev = time.ticks_ms()
             return True
 
-        self.motors.forward(self.speed_pct)
-        self.progreso_cm += getattr(config, "SPEED_CM_PER_SEC", 25.0) * dt_s
-        if self.progreso_cm >= self.meta_cm:
-            return self._alcanzar_meta()
-        return False
+        self.motors.forward(self._speed_pct)
+        self.progreso_cm += config.SPEED_CM_PER_SEC * dt_s
+        return self._meta() if self.progreso_cm >= self._meta_cm else False
+
+    def is_busy(self):
+        if self._pasos:
+            return self._pasos[0][0] not in ("PAUSA", "PAUSA_PARED")
+        return self.state == "AVANZANDO" and self.last_distance <= config.UMBRAL_CM + 25.0
 
     def apply_command(self, data):
-        action = data.get("action", "").upper()
-        if action == "STOP":
+        if not isinstance(data, dict) or "action" not in data:
+            raise CommandPayloadError("Falta campo 'action'")
+        act = str(data["action"]).upper()
+        if act == "STOP":
             self.state = "DETENIDO"
             self.motors.stop()
-        elif action == "START":
+        elif act == "START":
             if self.state == "META_ALCANZADA":
-                self._reiniciar_mision(self.meta_cm)
+                self._reset(self._meta_cm)
             else:
                 self.state = "EVADIENDO" if self._pasos else "AVANZANDO"
-                now = time.ticks_ms()
-                self._t_paso = now
-                self._t_prev = now
-                self._libres = 0
-        elif action == "SET_GOAL":
-            self._reiniciar_mision(data.get("meta_cm", getattr(config, "DEFAULT_GOAL_CM", 150.0)))
-        elif action == "SET_SPEED":
-            self.speed_pct = max(30, min(100, int(data.get("speed_pct", 90))))
+                self._t_paso = self._t_prev = self._t_sonar = time.ticks_ms()
+                self._libres = self._hits = 0
+        elif act == "SET_GOAL":
+            if "meta_cm" not in data:
+                raise CommandPayloadError("SET_GOAL requiere 'meta_cm'")
+            self._reset(data["meta_cm"])
+        elif act == "SET_SPEED":
+            if "speed_pct" not in data:
+                raise CommandPayloadError("SET_SPEED requiere 'speed_pct'")
+            self.speed_pct = data["speed_pct"]
+        else:
+            raise CommandPayloadError("Accion desconocida: {}".format(act))
 
-    def telemetry_dict(self, rssi=-99):
+    def telemetry(self, rssi=-99):
         return {
             "state": self.state,
             "distance_cm": round(self.last_distance, 1),
@@ -216,7 +320,7 @@ class RoverFSM:
             "heading_deg": round(self.heading_deg, 1),
             "obs_x": self.obs_x,
             "obs_y": self.obs_y,
-            "meta_cm": round(self.meta_cm, 1),
-            "speed_pct": self.speed_pct,
+            "meta_cm": round(self._meta_cm, 1),
+            "speed_pct": self._speed_pct,
             "rssi": rssi,
         }

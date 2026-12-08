@@ -1,44 +1,49 @@
 # --- WiFi y MQTT ---
-WIFI_SSID = "INFINITUMC1B3"          # Cambia por tu hotspot 2.4 GHz si estas en el ITC
-WIFI_PASS = "PON_TU_CLAVE_AQUI"      # Escribe aqui tu contrasena WiFi exacta
+WIFI_SSID = "INFINITUMC1B3"          # Hotspot 2.4 GHz si estas en el ITC
+WIFI_PASS = "txDewD2zGK"      # Escribe tu contrasena WiFi exacta
 MQTT_BROKER = "broker.hivemq.com"
 MQTT_PORT = 1883
 MQTT_CLIENT_ID = "roverscan-mario-2026"
-CLIENT_ID = MQTT_CLIENT_ID
 TOPIC_TELEMETRY = b"roverscan/telemetry"
 TOPIC_COMMAND = b"roverscan/command"
+LINK_TIMEOUT_MS = 15000              # Timeout para detectar desconexion
 
-# --- Pines L298N (ESP32-WROVER seguros: sin GPIO 16, 17 ni 6-12) ---
-PIN_ENA = 25
-PIN_IN1 = 26
-PIN_IN2 = 27
-PIN_IN3 = 14
-PIN_IN4 = 13
-PIN_ENB = 32
+# --- Pines (ESP32-WROVER seguros) ---
+PIN_ENA, PIN_IN1, PIN_IN2 = 25, 26, 27
+PIN_IN3, PIN_IN4, PIN_ENB = 14, 13, 32
+PIN_TRIG, PIN_ECHO = 33, 35
+PIN_SERVO, PIN_LED = 18, 19
 
-# --- Pines HC-SR04, Servo SG90 y LED ---
-PIN_TRIG = 33
-PIN_ECHO = 35
-PIN_SERVO = 18
-PIN_LED = 19                         # Cambia a 2 si prefieres el LED azul integrado
+# --- Servo SG90 y Sensor HC-SR04 ---
+SERVO_DUTY_MIN, SERVO_DUTY_MAX = 26, 128
+SCAN_ANGLES = (30, 90, 150)          # (derecha, centro, izquierda)
+WALL_ANGLES = (5, 175)               # (derecha, izquierda) perpendicular
+SENSOR_SCALE, SENSOR_OFFSET_CM = 1.00, 0.0
 
-# --- Calibracion del Servo SG90 ---
-SERVO_DUTY_MIN = 26                  # Pon aqui tu duty_min sin zumbido
-SERVO_DUTY_MAX = 128                 # Pon aqui tu duty_max sin zumbido
-SCAN_ANGLES = (30, 90, 150)          # (derecha, centro, izquierda). Invierte a (150, 90, 30) si gira al reves
-
-# --- Compensacion de linea recta (Trim para rueda loca) ---
-# Si el carrito se va a la DERECHA, baja MOTOR_LEFT_TRIM (ej. 0.90, 0.85)
-# Si el carrito se va a la IZQUIERDA, baja MOTOR_RIGHT_TRIM (ej. 0.90, 0.85)
-MOTOR_LEFT_TRIM = 1.00
-MOTOR_RIGHT_TRIM = 1.00
-
-# --- Calibracion de movimiento y evasion ---
-UMBRAL_CM = 25.0
+# --- Linea recta y velocidad (chasis 22x13 cm) ---
+MOTOR_LEFT_TRIM, MOTOR_RIGHT_TRIM = 0.935, 1.00
+UMBRAL_CM = 28.0
 DEFAULT_GOAL_CM = 150.0
 DEFAULT_SPEED_PCT = 90
-SPEED_CM_PER_SEC = 25.0
-TURN_90_MS = 450
-DODGE_SIDE_MS = 700
-SIDE_CLEAR_CM = 45.0
-DODGE_MARGIN_MS = 500
+SPEED_CM_PER_SEC = 55.1
+
+# --- Giros, pausas y rodeo dinamico ---
+TURN_LEFT_90_MS, TURN_RIGHT_90_MS = 310, 260
+STEP_PAUSE_MS = 140
+FRONT_CLEAR_CM, SIDE_CLEAR_CM = 55.0, 42.0
+DODGE_WIDTH_MARGIN_MS = 480
+MAX_WIDTH_SCAN_MS = 1800
+DODGE_MARGIN_MS = 400
+RETURN_TIME_RATIO = 1.00
+
+# --- Barrido polar y filtro de huecos ---
+SCAN_STEP_DEG = 10
+GAP_FREE_CM = 65.0
+MIN_GAP_CM = 28.0
+
+# --- Jerarquia de excepciones propias ---
+class RoverError(Exception): pass
+class HardwareConfigError(RoverError): pass
+class SensorReadError(RoverError): pass
+class CommandPayloadError(RoverError): pass
+class NetworkLinkError(RoverError): pass

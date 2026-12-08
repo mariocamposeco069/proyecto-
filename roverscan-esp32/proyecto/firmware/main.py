@@ -1,25 +1,36 @@
 import json
 import time
 import network
-from machine import Pin
 from umqtt.simple import MQTTClient
+try:
+    from umqtt.simple import MQTTException
+except ImportError:
+    class MQTTException(OSError):
+        pass
 
 import config
-from drivers import MotorL298N, HCSR04, ServoSG90
+from config import CommandPayloadError, NetworkLinkError, RoverError
+from drivers import MotorL298N, HCSR04, ServoSG90, StatusLED
 from rover_fsm import RoverFSM
 
 
-class ResilientMQTT:
-    """Enlace WiFi/MQTT no bloqueante que evita errores de estado interno."""
+class MQTTLink:
+    """Enlace WiFi/MQTT no bloqueante con control de timeout y excepciones propias."""
 
-    def __init__(self, on_command):
+    def __init__(self, on_cmd):
         self.wlan = network.WLAN(network.STA_IF)
         self.client = None
-        self.connected = False
-        self.on_command = on_command
-        self._last_wifi_try = -10000
-        self._last_mqtt_try = -10000
+        self.ok = False
+        self.on_cmd = on_cmd
+        self._t_wifi = -10000
+        self._t_mqtt = -10000
+        self._last_ok = time.ticks_ms()
+        self._timeout_warned = False
         self._reset_wifi()
+
+    @property
+    def is_timed_out(self):
+        return (not self.ok) and (time.ticks_diff(time.ticks_ms(), self._last_ok) >= config.LINK_TIMEOUT_MS)
 
     def _reset_wifi(self):
         try:
@@ -30,108 +41,118 @@ class ResilientMQTT:
         except OSError:
             pass
 
-    def _mqtt_cb(self, topic, msg):
+    def _cb(self, topic, msg):
         try:
-            data = json.loads(msg.decode())
-            self.on_command(data)
-        except Exception as e:
-            print("Comando ignorado:", e)
+            self.on_cmd(json.loads(msg.decode()))
+        except (ValueError, UnicodeError, CommandPayloadError) as exc:
+            print("[WARN] Comando invalido:", exc)
 
-    def ensure_connected(self):
+    def _connect_mqtt(self):
+        try:
+            self.client = MQTTClient(
+                config.MQTT_CLIENT_ID, config.MQTT_BROKER,
+                port=config.MQTT_PORT, keepalive=30,
+            )
+            self.client.set_callback(self._cb)
+            self.client.connect()
+            self.client.subscribe(config.TOPIC_COMMAND)
+        except (OSError, MQTTException) as exc:
+            raise NetworkLinkError("Fallo MQTT: {}".format(exc))
+
+    def poll(self):
         now = time.ticks_ms()
+        if self.is_timed_out and not self._timeout_warned:
+            self._timeout_warned = True
+            print("[ERROR] Timeout de enlace (>{}ms)".format(config.LINK_TIMEOUT_MS))
 
         if not self.wlan.isconnected():
-            self.connected = False
-            if time.ticks_diff(now, self._last_wifi_try) >= 6000:
-                self._last_wifi_try = now
-                print("Conectando WiFi a:", config.WIFI_SSID)
+            self.ok = False
+            if time.ticks_diff(now, self._t_wifi) >= 6000:
+                self._t_wifi = now
                 try:
                     self._reset_wifi()
                     self.wlan.connect(config.WIFI_SSID, config.WIFI_PASS)
-                except OSError as e:
-                    print("Error WiFi:", e)
-            return False
-
-        if not self.connected:
-            if time.ticks_diff(now, self._last_mqtt_try) < 4000:
-                return False
-            self._last_mqtt_try = now
-            try:
-                client_id = getattr(config, "CLIENT_ID", getattr(config, "MQTT_CLIENT_ID", "roverscan-esp32"))
-                self.client = MQTTClient(
-                    client_id,
-                    config.MQTT_BROKER,
-                    port=config.MQTT_PORT,
-                    keepalive=30,
-                )
-                self.client.set_callback(self._mqtt_cb)
-                self.client.connect()
-                self.client.subscribe(config.TOPIC_COMMAND)
-                self.connected = True
-                print("WiFi IP:", self.wlan.ifconfig()[0], "| MQTT conectado")
-            except Exception as e:
-                print("Error MQTT:", e)
-                self.connected = False
-        return self.connected
-
-    def poll(self):
-        if not self.ensure_connected():
+                except OSError as exc:
+                    print("[ERROR] WiFi:", exc)
             return
+
+        if not self.ok:
+            if time.ticks_diff(now, self._t_mqtt) < 4000:
+                return
+            self._t_mqtt = now
+            try:
+                self._connect_mqtt()
+                self.ok = True
+                self._last_ok = now
+                self._timeout_warned = False
+                print("[INFO] IP:", self.wlan.ifconfig()[0], "| MQTT OK")
+            except NetworkLinkError as exc:
+                print("[ERROR]", exc)
+            return
+
         try:
             self.client.check_msg()
-        except Exception as e:
-            print("Desconexion MQTT:", e)
-            self.connected = False
+            self._last_ok = now
+        except (OSError, MQTTException) as exc:
+            self.ok = False
+            print("[WARN] MQTT desconectado:", exc)
 
     def publish(self, payload):
-        if not self.connected:
+        if not self.ok:
             return
         try:
             self.client.publish(config.TOPIC_TELEMETRY, json.dumps(payload).encode())
-        except Exception as e:
-            print("Error al publicar:", e)
-            self.connected = False
+            self._last_ok = time.ticks_ms()
+        except (OSError, MQTTException) as exc:
+            self.ok = False
+            print("[WARN] Error al publicar:", exc)
 
     def rssi(self):
         if not self.wlan.isconnected():
             return -99
         try:
             return self.wlan.status("rssi")
-        except Exception:
+        except OSError:
             return -99
 
 
 def main():
-    motors = MotorL298N(
-        config.PIN_ENA, config.PIN_IN1, config.PIN_IN2,
-        config.PIN_IN3, config.PIN_IN4, config.PIN_ENB,
-    )
-    sensor = HCSR04(config.PIN_TRIG, config.PIN_ECHO)
-    servo = ServoSG90(config.PIN_SERVO)
-    led = Pin(config.PIN_LED, Pin.OUT)
+    motors = MotorL298N()
+    sensor = HCSR04()
+    servo = ServoSG90()
+    led = StatusLED()
+    devices = (motors, sensor, servo, led)
 
     rover = RoverFSM(motors, sensor, servo, led)
-    mqtt = ResilientMQTT(rover.apply_command)
+    mqtt = MQTTLink(rover.apply_command)
+    for dev in devices:
+        print("HW:", dev)
+    print("FSM:", rover)
 
     last_pub = time.ticks_ms()
+    pending = False
 
     try:
         while True:
-            changed = rover.step()
-            mqtt.poll()
-
-            now = time.ticks_ms()
-            if changed or time.ticks_diff(now, last_pub) >= 250:
-                last_pub = now
-                mqtt.publish(rover.telemetry_dict(rssi=mqtt.rssi()))
-
-            time.sleep_ms(20)
+            if rover.step():
+                pending = True
+            if not rover.is_busy():
+                mqtt.poll()
+                now = time.ticks_ms()
+                if pending or time.ticks_diff(now, last_pub) >= 350:
+                    last_pub = now
+                    pending = False
+                    mqtt.publish(rover.telemetry(mqtt.rssi()))
+                time.sleep_ms(15)
+            else:
+                time.sleep_ms(5)
     except KeyboardInterrupt:
         print("Rover detenido manualmente.")
+    except RoverError as exc:
+        print("[CRITICAL] Error Rover:", exc)
     finally:
-        motors.stop()
-        servo.deinit()
-        led.value(0)
+        for dev in devices:
+            dev.deinit()
 
 
 main()
