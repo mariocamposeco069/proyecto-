@@ -1,6 +1,6 @@
 # --- WiFi y MQTT ---
 WIFI_SSID = "nombre_de_la_red"          # Hotspot 2.4 GHz si estas en el ITC
-WIFI_PASS = "codigo"      # Escribe tu contrasena WiFi exacta
+WIFI_PASS = "contraseña"      # Escribe tu contrasena WiFi exacta
 MQTT_BROKER = "broker.hivemq.com"
 MQTT_PORT = 1883
 MQTT_CLIENT_ID = "roverscan-mario-2026"
