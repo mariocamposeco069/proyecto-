@@ -8,13 +8,14 @@ from drivers import DistanceSensor
 class RoverFSM:
     """Maquina de estados con barrido polar, filtro de huecos y rodeo dinamico 90 deg."""
 
-    def __init__(self, motors, sensor, servo, led):
+    def __init__(self, motors, sensor, servo, led, env_sensor=None):
         if not isinstance(sensor, DistanceSensor):
             raise HardwareConfigError("sensor debe heredar de DistanceSensor")
         self.motors = motors
         self.sensor = sensor
         self.servo = servo
         self.led = led
+        self.env_sensor = env_sensor
         self._speed_pct = config.DEFAULT_SPEED_PCT
         self._meta_cm = float(config.DEFAULT_GOAL_CM)
         self._reset(config.DEFAULT_GOAL_CM)
@@ -49,7 +50,7 @@ class RoverFSM:
 
     @property
     def proximity_alarm(self):
-        return self.last_distance <= config.UMBRAL_CM
+        return self.sensor.healthy and (self.last_distance <= config.UMBRAL_CM)
 
     def __str__(self):
         return "RoverFSM[{} | {:.1f}/{:.1f}cm | dist={:.1f}cm | ev={}]".format(
@@ -283,7 +284,9 @@ class RoverFSM:
     def is_busy(self):
         if self._pasos:
             return self._pasos[0][0] not in ("PAUSA", "PAUSA_PARED")
-        return self.state == "AVANZANDO" and self.last_distance <= config.UMBRAL_CM + 25.0
+        return self.state == "AVANZANDO" and self.sensor.healthy and (
+            self.last_distance <= config.UMBRAL_CM + 25.0
+        )
 
     def apply_command(self, data):
         if not isinstance(data, dict) or "action" not in data:
@@ -311,7 +314,7 @@ class RoverFSM:
             raise CommandPayloadError("Accion desconocida: {}".format(act))
 
     def telemetry(self, rssi=-99):
-        return {
+        data = {
             "state": self.state,
             "distance_cm": round(self.last_distance, 1),
             "evasiones": self.evasiones,
@@ -323,4 +326,10 @@ class RoverFSM:
             "meta_cm": round(self._meta_cm, 1),
             "speed_pct": self._speed_pct,
             "rssi": rssi,
+            "sonar_ok": self.sensor.healthy,
         }
+        if self.env_sensor is not None:
+            data["temp_c"] = round(self.env_sensor.temp_c, 1)
+            data["hum_pct"] = round(self.env_sensor.hum_pct, 1)
+            data["dht_ok"] = self.env_sensor.healthy
+        return data

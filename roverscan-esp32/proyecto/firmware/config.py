@@ -13,12 +13,16 @@ PIN_ENA, PIN_IN1, PIN_IN2 = 25, 26, 27
 PIN_IN3, PIN_IN4, PIN_ENB = 14, 13, 32
 PIN_TRIG, PIN_ECHO = 33, 35
 PIN_SERVO, PIN_LED = 18, 19
+PIN_DHT = 22                         # DHT11 (alimentar a 3.3V y GND)
 
-# --- Servo SG90 y Sensor HC-SR04 ---
+# --- Servo SG90, HC-SR04 y tolerancia a fallos ---
 SERVO_DUTY_MIN, SERVO_DUTY_MAX = 26, 128
 SCAN_ANGLES = (30, 90, 150)          # (derecha, centro, izquierda)
 WALL_ANGLES = (5, 175)               # (derecha, izquierda) perpendicular
 SENSOR_SCALE, SENSOR_OFFSET_CM = 1.00, 0.0
+DHT_INTERVAL_MS = 4000               # Lectura ambiental fuera de maniobras
+SENSOR_FAIL_LIMIT = 5                # Fallos seguidos para declarar desconexion
+SENSOR_RETRY_MS = 500                # Reintento automatico si se reconecta
 
 # --- Linea recta y velocidad (chasis 22x13 cm) ---
 MOTOR_LEFT_TRIM, MOTOR_RIGHT_TRIM = 0.935, 1.00

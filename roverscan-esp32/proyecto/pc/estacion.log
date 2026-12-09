@@ -252,3 +252,17 @@
 2026-12-08 15:19:34,103 [WARNING] Pérdida de señal con MqttRoverSource(mode=REAL) (>3.5s)
 2026-12-08 15:20:17,529 [INFO] Comando MQTT enviado: RoverCommand(SET_GOAL, meta=200cm, vel=75%)
 2026-12-08 15:20:58,367 [INFO] Monitor detenido correctamente
+2026-12-09 11:15:48,556 [INFO] Fuente activa cambiada a SimulatedRoverSource(mode=SIMULADO)
+2026-12-09 11:15:59,937 [INFO] MQTT iniciado hacia broker.hivemq.com:1883
+2026-12-09 11:15:59,938 [INFO] Fuente activa cambiada a MqttRoverSource(mode=REAL)
+2026-12-09 11:16:10,862 [WARNING] Pérdida de señal con MqttRoverSource(mode=REAL) (>3.5s)
+2026-12-09 11:18:50,678 [INFO] Comando MQTT enviado: RoverCommand(SET_GOAL, meta=200cm, vel=75%)
+2026-12-09 11:18:59,203 [INFO] Comando MQTT enviado: RoverCommand(SET_GOAL, meta=200cm, vel=75%)
+2026-12-09 11:20:19,913 [INFO] Comando MQTT enviado: RoverCommand(SET_GOAL, meta=200cm, vel=75%)
+2026-12-09 11:20:38,007 [INFO] Comando MQTT enviado: RoverCommand(SET_GOAL, meta=200cm, vel=75%)
+2026-12-09 11:23:03,681 [INFO] Comando MQTT enviado: RoverCommand(SET_GOAL, meta=500cm, vel=75%)
+2026-12-09 11:25:21,050 [INFO] Comando MQTT enviado: RoverCommand(SET_GOAL, meta=500cm, vel=75%)
+2026-12-09 11:25:41,150 [INFO] Comando MQTT enviado: RoverCommand(STOP, meta=150cm, vel=75%)
+2026-12-09 11:27:23,851 [INFO] Comando MQTT enviado: RoverCommand(SET_GOAL, meta=500cm, vel=75%)
+2026-12-09 11:29:17,145 [INFO] Comando MQTT enviado: RoverCommand(SET_GOAL, meta=500cm, vel=75%)
+2026-12-09 11:31:05,363 [WARNING] Pérdida de señal con MqttRoverSource(mode=REAL) (>3.5s)

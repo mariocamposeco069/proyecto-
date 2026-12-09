@@ -1,4 +1,5 @@
 import time
+import dht
 from machine import Pin, PWM, time_pulse_us
 import config
 from config import HardwareConfigError, SensorReadError
@@ -8,10 +9,15 @@ class HardwareDevice:
     """Clase base abstracta para perifericos del rover."""
     def __init__(self, name):
         self._name = name
+        self._healthy = True
 
     @property
     def name(self):
         return self._name
+
+    @property
+    def healthy(self):
+        return self._healthy
 
     def status(self):
         raise NotImplementedError("Implementar status()")
@@ -82,7 +88,7 @@ class MotorL298N(HardwareDevice):
 
 
 class HCSR04(DistanceSensor):
-    """Sensor ultrasonico calibrado con filtro de mediana."""
+    """Sensor ultrasonico con compensacion termica y modo degradado ante desconexion."""
     def __init__(self, trig_pin=None, echo_pin=None, timeout_us=12000):
         super().__init__("HCSR04")
         if timeout_us <= 0:
@@ -90,7 +96,20 @@ class HCSR04(DistanceSensor):
         self.trig = Pin(config.PIN_TRIG if trig_pin is None else trig_pin, Pin.OUT, value=0)
         self.echo = Pin(config.PIN_ECHO if echo_pin is None else echo_pin, Pin.IN)
         self.timeout_us = timeout_us
+        self._sound_cm_us = 0.0343
         self._last_cm = 200.0
+        self._fail_count = 0
+        self._last_retry = 0
+
+    @property
+    def sound_cm_us(self):
+        return self._sound_cm_us
+
+    @sound_cm_us.setter
+    def sound_cm_us(self, value):
+        if not isinstance(value, (int, float)) or not (0.030 <= value <= 0.040):
+            raise HardwareConfigError("Velocidad de sonido fuera de rango: {}".format(value))
+        self._sound_cm_us = float(value)
 
     def _raw_cm(self):
         self.trig.value(0)
@@ -102,30 +121,98 @@ class HCSR04(DistanceSensor):
             dur = time_pulse_us(self.echo, 1, self.timeout_us)
         except OSError as exc:
             raise SensorReadError("Fallo pulso: {}".format(exc))
+        if dur == -2:
+            raise SensorReadError("ECHO sin respuesta (desconectado)")
         if dur <= 0:
-            raise SensorReadError("Timeout eco")
-        return (dur * 0.0343) / 2.0
+            return 200.0
+        return (dur * self._sound_cm_us) / 2.0
 
     def distance_cm(self, samples=1):
+        now = time.ticks_ms()
+        if not self._healthy and time.ticks_diff(now, self._last_retry) < config.SENSOR_RETRY_MS:
+            self._last_cm = 200.0
+            return 200.0
+
         n = max(1, int(samples))
         vals = []
+        ok_reads = 0
         for i in range(n):
             try:
                 vals.append(self._raw_cm())
+                ok_reads += 1
             except SensorReadError:
                 vals.append(200.0)
             if i < n - 1:
                 time.sleep_ms(8)
+
+        if ok_reads == 0:
+            self._fail_count += 1
+            if self._fail_count >= config.SENSOR_FAIL_LIMIT:
+                self._healthy = False
+                self._last_retry = now
+            self._last_cm = 200.0
+            return 200.0
+
+        self._fail_count = 0
+        self._healthy = True
         vals.sort()
         med = vals[n // 2]
-        self._last_cm = 200.0 if med >= 195.0 else max(2.0, min(200.0, med * config.SENSOR_SCALE + config.SENSOR_OFFSET_CM))
+        self._last_cm = 200.0 if med >= 195.0 else max(
+            2.0, min(200.0, med * config.SENSOR_SCALE + config.SENSOR_OFFSET_CM)
+        )
         return self._last_cm
 
     def status(self):
-        return "{:.1f}cm".format(self._last_cm)
+        return "{:.1f}cm".format(self._last_cm) if self._healthy else "DESCONECTADO"
 
     def deinit(self):
         self.trig.value(0)
+
+
+class EnvSensorDHT11(HardwareDevice):
+    """Sensor DHT11 con compensacion de velocidad del sonido y tolerancia a desconexion."""
+    def __init__(self, pin=None, interval_ms=None):
+        super().__init__("DHT11")
+        self._dht = dht.DHT11(Pin(config.PIN_DHT if pin is None else pin))
+        self._interval = config.DHT_INTERVAL_MS if interval_ms is None else interval_ms
+        self._last_ms = -self._interval
+        self._temp_c = 25.0
+        self._hum_pct = 50.0
+
+    @property
+    def temp_c(self):
+        return self._temp_c
+
+    @property
+    def hum_pct(self):
+        return self._hum_pct
+
+    @property
+    def sound_cm_us(self):
+        if not self._healthy:
+            return 0.0343
+        return (331.3 + 0.606 * self._temp_c) * 0.0001
+
+    def update(self):
+        now = time.ticks_ms()
+        if time.ticks_diff(now, self._last_ms) < self._interval:
+            return False
+        self._last_ms = now
+        try:
+            self._dht.measure()
+            self._temp_c = float(self._dht.temperature())
+            self._hum_pct = float(self._dht.humidity())
+            self._healthy = True
+            return True
+        except OSError as exc:
+            self._healthy = False
+            raise SensorReadError("DHT11 desconectado o sin respuesta: {}".format(exc))
+
+    def status(self):
+        return "{:.0f}C/{:.0f}%".format(self._temp_c, self._hum_pct) if self._healthy else "DESCONECTADO"
+
+    def deinit(self):
+        pass
 
 
 class ServoSG90(HardwareDevice):

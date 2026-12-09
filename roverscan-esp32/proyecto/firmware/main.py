@@ -9,8 +9,8 @@ except ImportError:
         pass
 
 import config
-from config import CommandPayloadError, NetworkLinkError, RoverError
-from drivers import MotorL298N, HCSR04, ServoSG90, StatusLED
+from config import CommandPayloadError, NetworkLinkError, RoverError, SensorReadError
+from drivers import MotorL298N, HCSR04, EnvSensorDHT11, ServoSG90, StatusLED
 from rover_fsm import RoverFSM
 
 
@@ -119,11 +119,12 @@ class MQTTLink:
 def main():
     motors = MotorL298N()
     sensor = HCSR04()
+    env = EnvSensorDHT11()
     servo = ServoSG90()
     led = StatusLED()
-    devices = (motors, sensor, servo, led)
+    devices = (motors, sensor, env, servo, led)
 
-    rover = RoverFSM(motors, sensor, servo, led)
+    rover = RoverFSM(motors, sensor, servo, led, env_sensor=env)
     mqtt = MQTTLink(rover.apply_command)
     for dev in devices:
         print("HW:", dev)
@@ -131,12 +132,34 @@ def main():
 
     last_pub = time.ticks_ms()
     pending = False
+    dht_warned = False
+    sonar_warned = False
 
     try:
         while True:
             if rover.step():
                 pending = True
+
+            if not sensor.healthy and not sonar_warned:
+                sonar_warned = True
+                print("[WARN] HC-SR04 desconectado: continuando por odometria de tiempo")
+            elif sensor.healthy and sonar_warned:
+                sonar_warned = False
+                print("[INFO] HC-SR04 reconectado")
+
             if not rover.is_busy():
+                try:
+                    if env.update():
+                        sensor.sound_cm_us = env.sound_cm_us
+                        if dht_warned:
+                            dht_warned = False
+                            print("[INFO] DHT11 reconectado:", env)
+                except SensorReadError as exc:
+                    sensor.sound_cm_us = 0.0343
+                    if not dht_warned:
+                        dht_warned = True
+                        print("[WARN]", exc, "| usando velocidad de sonido estandar")
+
                 mqtt.poll()
                 now = time.ticks_ms()
                 if pending or time.ticks_diff(now, last_pub) >= 350:
