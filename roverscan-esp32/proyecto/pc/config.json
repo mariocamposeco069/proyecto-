@@ -1,8 +1,14 @@
 {
-  "modo": "simulado",
-  "broker": "broker.hivemq.com",
-  "puerto": 1883,
-  "meta_cm": 150.0,
-  "umbral_alarma_cm": 25.0,
-  "timeout_s": 3.5
+  "mode": "mqtt",
+  "mqtt_broker": "broker.hivemq.com",
+  "mqtt_port": 1883,
+  "mqtt_client_id": "roverscan-pc-mario-2026",
+  "topic_telemetry": "roverscan/telemetry",
+  "topic_command": "roverscan/command",
+  "timeout_s": 5.0,
+  "umbral_cm": 28.0,
+  "csv_file": "lecturas.csv",
+  "log_file": "estacion.log",
+  "web_host": "127.0.0.1",
+  "web_port": 5000
 }

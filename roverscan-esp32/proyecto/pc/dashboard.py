@@ -1,863 +1,241 @@
-import json
-from pathlib import Path
+import atexit
 from flask import Flask, jsonify, render_template_string, request
 
-from contracts import RoverCommand
-from excepciones import ValorInvalidoError
-from monitor import RoverMonitor
-from sources import MqttRoverSource, SimulatedRoverSource
-
-CONFIG = json.loads((Path(__file__).resolve().parent / "config.json").read_text(encoding="utf-8"))
-MQTT_BROKER = CONFIG["broker"]
-MQTT_PORT = int(CONFIG["puerto"])
-
-app = Flask(__name__)
-
-fuente_inicial = (
-    MqttRoverSource(MQTT_BROKER, MQTT_PORT)
-    if CONFIG.get("modo") == "real"
-    else SimulatedRoverSource(meta_cm=float(CONFIG["meta_cm"]))
-)
-monitor = RoverMonitor(
-    fuente_inicial,
-    timeout_s=float(CONFIG["timeout_s"]),
-    umbral_alarma_cm=float(CONFIG["umbral_alarma_cm"]),
-)
+from excepciones import ConfiguracionError, DesconexionError, RoverScanError, ValorInvalidoError
+from monitor import RoverMonitor, load_config
+from sources import MQTTRoverSource, SimulatedRoverSource
 
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="es">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>RoverScan // HMI</title>
-  <style>
-    :root {
-      --bg: #121315;
-      --panel: #191b1f;
-      --panel-alt: #141619;
-      --border: #2c3038;
-      --text: #e4e7ec;
-      --muted: #8a92a0;
-      --ok: #22c55e;
-      --err: #ef4444;
-      --warn: #eab308;
-      --mono: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
-      --sans: "Segoe UI", system-ui, -apple-system, sans-serif;
-    }
-
-    * { box-sizing: border-box; }
-
-    body {
-      margin: 0;
-      background: var(--bg);
-      color: var(--text);
-      font-family: var(--sans);
-      font-size: 14px;
-    }
-
-    header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      padding: 12px 20px;
-      background: var(--panel);
-      border-bottom: 1px solid var(--border);
-      flex-wrap: wrap;
-      gap: 12px;
-    }
-
-    .brand {
-      display: flex;
-      align-items: baseline;
-      gap: 10px;
-    }
-
-    .brand h1 {
-      margin: 0;
-      font-family: var(--mono);
-      font-size: 1rem;
-      letter-spacing: 0.08em;
-      font-weight: 700;
-    }
-
-    .brand span {
-      font-family: var(--mono);
-      font-size: 0.78rem;
-      color: var(--muted);
-    }
-
-    .status-bar {
-      display: flex;
-      align-items: center;
-      gap: 14px;
-    }
-
-    .conn-indicator {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      padding: 5px 10px;
-      border: 1px solid var(--border);
-      background: var(--panel-alt);
-      font-family: var(--mono);
-      font-size: 0.82rem;
-      font-weight: 700;
-      letter-spacing: 0.05em;
-    }
-
-    .led {
-      width: 9px;
-      height: 9px;
-      border-radius: 50%;
-      background: var(--err);
-    }
-
-    .conn-indicator.online {
-      border-color: #1f4d2e;
-      color: var(--ok);
-    }
-
-    .conn-indicator.online .led {
-      background: var(--ok);
-      box-shadow: 0 0 6px var(--ok);
-    }
-
-    .conn-indicator.offline {
-      border-color: #522020;
-      color: var(--err);
-    }
-
-    .mode-switch {
-      display: inline-flex;
-      border: 1px solid var(--border);
-    }
-
-    .mode-switch button {
-      border: none;
-      background: var(--panel-alt);
-      color: var(--muted);
-      padding: 6px 12px;
-      font-family: var(--mono);
-      font-size: 0.78rem;
-      cursor: pointer;
-    }
-
-    .mode-switch button.active {
-      background: #2b303a;
-      color: var(--text);
-      font-weight: 700;
-    }
-
-    .alarm-banner {
-      display: none;
-      max-width: 1180px;
-      margin: 14px auto 0;
-      padding: 10px 16px;
-      background: #451212;
-      border: 1px solid var(--err);
-      color: #fecaca;
-      font-family: var(--mono);
-      font-weight: 700;
-      letter-spacing: 0.04em;
-    }
-
-    .alarm-banner.active {
-      display: block;
-    }
-
-    main {
-      max-width: 1180px;
-      margin: 16px auto;
-      padding: 0 16px;
-      display: grid;
-      grid-template-columns: 1.25fr 1fr;
-      gap: 16px;
-      align-items: start;
-    }
-
-    @media (max-width: 900px) {
-      main { grid-template-columns: 1fr; }
-    }
-
-    .col-stack {
-      display: grid;
-      gap: 16px;
-    }
-
-    .panel {
-      background: var(--panel);
-      border: 1px solid var(--border);
-    }
-
-    .panel-header {
-      padding: 9px 14px;
-      border-bottom: 1px solid var(--border);
-      background: var(--panel-alt);
-      font-family: var(--mono);
-      font-size: 0.78rem;
-      color: var(--muted);
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-    }
-
-    .panel-body {
-      padding: 14px;
-    }
-
-    .map-wrap {
-      background: #0d0f12;
-      border: 1px solid var(--border);
-      position: relative;
-      width: 100%;
-      height: 430px;
-    }
-
-    #navMap {
-      display: block;
-      width: 100%;
-      height: 100%;
-    }
-
-    .map-legend {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 14px;
-      margin-top: 10px;
-      font-family: var(--mono);
-      font-size: 0.74rem;
-      color: var(--muted);
-      align-items: center;
-    }
-
-    .leg-item {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-    }
-
-    .swatch {
-      width: 10px;
-      height: 10px;
-      display: inline-block;
-    }
-
-    .goal-form {
-      display: grid;
-      grid-template-columns: 1fr auto;
-      gap: 10px;
-      margin-bottom: 14px;
-    }
-
-    .field-label {
-      display: block;
-      font-size: 0.76rem;
-      color: var(--muted);
-      margin-bottom: 6px;
-      font-family: var(--mono);
-      text-transform: uppercase;
-    }
-
-    .input-wrap {
-      display: flex;
-      align-items: center;
-      border: 1px solid var(--border);
-      background: var(--bg);
-    }
-
-    .input-wrap input {
-      width: 100%;
-      border: none;
-      background: transparent;
-      color: var(--text);
-      padding: 8px 12px;
-      font-family: var(--mono);
-      font-size: 0.98rem;
-      outline: none;
-    }
-
-    .input-wrap .unit {
-      padding: 0 10px;
-      color: var(--muted);
-      font-family: var(--mono);
-      font-size: 0.82rem;
-      border-left: 1px solid var(--border);
-    }
-
-    .btn {
-      border: 1px solid var(--border);
-      background: #23272f;
-      color: var(--text);
-      padding: 8px 14px;
-      font-family: var(--mono);
-      font-size: 0.8rem;
-      font-weight: 600;
-      cursor: pointer;
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-    }
-
-    .btn:hover { background: #2d323c; }
-    .btn:active { transform: translateY(1px); }
-
-    .btn-sm {
-      padding: 3px 8px;
-      font-size: 0.7rem;
-    }
-
-    .btn-primary {
-      background: #e4e7ec;
-      color: #121315;
-      border-color: #e4e7ec;
-    }
-    .btn-primary:hover { background: #ffffff; }
-
-    .btn-danger {
-      background: #3a1818;
-      border-color: #7f1d1d;
-      color: #fca5a5;
-    }
-    .btn-danger:hover { background: #4c1d1d; }
-
-    .controls-row {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 10px;
-      margin-bottom: 14px;
-    }
-
-    .progress-box {
-      border: 1px solid var(--border);
-      background: var(--bg);
-      padding: 12px;
-    }
-
-    .progress-meta {
-      display: flex;
-      justify-content: space-between;
-      font-family: var(--mono);
-      font-size: 0.82rem;
-      margin-bottom: 7px;
-    }
-
-    .track {
-      height: 12px;
-      background: #1f2228;
-      border: 1px solid var(--border);
-    }
-
-    .track-fill {
-      height: 100%;
-      width: 0%;
-      background: var(--ok);
-      transition: width 0.2s linear;
-    }
-
-    .telemetry-table {
-      width: 100%;
-      border-collapse: collapse;
-      font-family: var(--mono);
-    }
-
-    .telemetry-table tr {
-      border-bottom: 1px solid var(--border);
-    }
-
-    .telemetry-table tr:last-child { border-bottom: none; }
-
-    .telemetry-table td { padding: 8px 4px; }
-    .telemetry-table td.k { color: var(--muted); font-size: 0.78rem; }
-    .telemetry-table td.v { text-align: right; font-size: 0.92rem; font-weight: 700; }
-
-    .state-tag {
-      display: inline-block;
-      padding: 2px 8px;
-      border: 1px solid var(--border);
-      background: var(--bg);
-    }
-
-    .log-box {
-      margin-top: 12px;
-      border: 1px solid var(--border);
-      background: var(--bg);
-      height: 110px;
-      overflow-y: auto;
-      padding: 8px 10px;
-      font-family: var(--mono);
-      font-size: 0.74rem;
-      color: var(--muted);
-      line-height: 1.45;
-    }
-
-    .log-box div { white-space: nowrap; }
-    .log-box .t { color: #5c6470; margin-right: 6px; }
-  </style>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RoverScan HMI 3D</title>
+<style>
+  :root{--bg:#0d1117;--card:#161b22;--line:#30363d;--txt:#e6edf3;--mut:#8b949e;--ok:#2ea043;--warn:#d29922;--err:#f85149;--acc:#58a6ff}
+  *{box-sizing:border-box;font-family:system-ui,sans-serif}
+  body{margin:0;background:var(--bg);color:var(--txt);padding:14px}
+  header,.row,.badges{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  header{justify-content:space-between;margin-bottom:12px}
+  h1{margin:0;font-size:1.2rem;color:var(--acc)}
+  .grid{display:grid;grid-template-columns:1.6fr 1fr;gap:12px}
+  @media(max-width:900px){.grid{grid-template-columns:1fr}}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px}
+  #viewport{width:100%;height:420px;border-radius:8px;overflow:hidden;background:#090d12}
+  .metrics{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0}
+  .m{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+  .m small{color:var(--mut);display:block;font-size:.75rem}
+  .m strong{font-size:1.05rem}
+  .badge{padding:4px 10px;border-radius:999px;font-size:.78rem;font-weight:600;background:#21262d;border:1px solid var(--line)}
+  .ok{background:rgba(46,160,67,.18);border-color:var(--ok);color:#7ee787}
+  .err{background:rgba(248,81,73,.18);border-color:var(--err);color:#ff7b72}
+  .warn{background:rgba(210,153,34,.18);border-color:var(--warn);color:#f2cc60}
+  button{cursor:pointer;border:1px solid var(--line);background:#21262d;color:var(--txt);padding:7px 12px;border-radius:6px;font-weight:600}
+  button.primary{background:var(--ok);border-color:var(--ok)}
+  button.danger{background:var(--err);border-color:var(--err)}
+  input{background:var(--bg);color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:6px 8px;width:86px}
+  #alerts{min-height:22px;margin-top:8px;font-size:.84rem;color:#ff7b72}
+  #logs{max-height:130px;overflow-y:auto;font:12px monospace;color:var(--mut);background:var(--bg);padding:8px;border-radius:6px;border:1px solid var(--line);margin-top:8px}
+</style>
 </head>
 <body>
-  <header>
-    <div class="brand">
-      <h1>ROVERSCAN // HMI</h1>
-      <span>ESP32-WROVER · MQTT</span>
-    </div>
-
-    <div class="status-bar">
-      <div id="connBox" class="conn-indicator offline">
-        <span class="led"></span>
-        <span id="connText">DESCONECTADO</span>
-      </div>
-
-      <div class="mode-switch">
-        <button id="btnSim" class="active" onclick="switchMode('sim')">SIMULADO</button>
-        <button id="btnReal" onclick="switchMode('real')">ESP32 REAL</button>
-      </div>
-    </div>
-  </header>
-
-  <div id="alarmBanner" class="alarm-banner">
-    ALARMA: OBSTÁCULO DETECTADO EN RUTA · MANIOBRA DE RODEO ACTIVA
+<header>
+  <h1>RoverScan 3D HUD &mdash; Telemetria y Sensores</h1>
+  <div class="row">
+    <span id="b-link" class="badge warn">ENLACE: ESPERANDO</span>
+    <span id="b-state" class="badge">ESTADO: --</span>
+    <button onclick="post('/api/mode',{mode:'mqtt'})">Modo MQTT</button>
+    <button onclick="post('/api/mode',{mode:'sim'})">Modo Simulador</button>
   </div>
-
-  <main>
-    <section class="panel">
-      <div class="panel-header">
-        <span>Mapa de Trayectoria (2D)</span>
-        <div>
-          <span id="coordLabel" style="margin-right:10px;">X: 0.0 · Y: 0.0 cm</span>
-          <button class="btn btn-sm" onclick="clearMap()">Limpiar</button>
-        </div>
-      </div>
-      <div class="panel-body">
-        <div class="map-wrap">
-          <canvas id="navMap"></canvas>
-        </div>
-        <div class="map-legend">
-          <span class="leg-item"><span class="swatch" style="background:#525a66;"></span>Ruta directa</span>
-          <span class="leg-item"><span class="swatch" style="background:#22c55e;"></span>Trayectoria rover</span>
-          <span class="leg-item"><span class="swatch" style="background:#ef4444;"></span>Obstáculo detectado</span>
-          <span class="leg-item"><span class="swatch" style="background:#38bdf8;"></span>Meta</span>
-        </div>
-      </div>
-    </section>
-
-    <div class="col-stack">
-      <section class="panel">
-        <div class="panel-header">
-          <span>Control de Misión</span>
-          <span id="modeLabel">MODO: SIMULADO</span>
-        </div>
-        <div class="panel-body">
-          <label class="field-label" for="goalInput">Definir distancia de meta (20 - 1000 cm)</label>
-          <div class="goal-form">
-            <div class="input-wrap">
-              <input id="goalInput" type="number" value="{{ meta_inicial }}" min="20" max="1000" step="10" />
-              <span class="unit">cm</span>
-            </div>
-            <button class="btn btn-primary" onclick="setGoal()">Enviar Meta</button>
-          </div>
-
-          <div class="controls-row">
-            <button class="btn" onclick="sendCmd('START')">Iniciar / Reanudar</button>
-            <button class="btn btn-danger" onclick="sendCmd('STOP')">Paro de Emergencia</button>
-          </div>
-
-          <div class="progress-box">
-            <div class="progress-meta">
-              <span>PROGRESO A META</span>
-              <span id="mProg">0.0 / {{ meta_inicial }}.0 cm (0%)</span>
-            </div>
-            <div class="track">
-              <div id="progBar" class="track-fill"></div>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <section class="panel">
-        <div class="panel-header">
-          <span>Telemetría en Vivo</span>
-          <span>250 ms</span>
-        </div>
-        <div class="panel-body">
-          <table class="telemetry-table">
-            <tr>
-              <td class="k">ESTADO FSM</td>
-              <td class="v"><span id="mState" class="state-tag">--</span></td>
-            </tr>
-            <tr>
-              <td class="k">DISTANCIA FRONTAL</td>
-              <td class="v" id="mDist">0.0 cm</td>
-            </tr>
-            <tr>
-              <td class="k">EVASIONES</td>
-              <td class="v" id="mEv">0</td>
-            </tr>
-            <tr>
-              <td class="k">SEÑAL WIFI (RSSI)</td>
-              <td class="v" id="mRssi">-- dBm</td>
-            </tr>
-          </table>
-
-          <div class="log-box" id="logBox"></div>
-        </div>
-      </section>
+</header>
+<div class="grid">
+  <div class="card"><div id="viewport"></div><div id="alerts"></div><div id="logs"></div></div>
+  <div class="card">
+    <div class="badges">
+      <span id="b-sonar" class="badge">HC-SR04: --</span>
+      <span id="b-dht" class="badge">DHT11: --</span>
+      <span id="b-mode" class="badge">FUENTE: --</span>
     </div>
-  </main>
+    <div class="metrics">
+      <div class="m"><small>Distancia HC-SR04</small><strong id="v-dist">-- cm</strong></div>
+      <div class="m"><small>Progreso / Meta</small><strong id="v-prog">-- / -- cm</strong></div>
+      <div class="m"><small>Temperatura DHT11</small><strong id="v-temp">-- &deg;C</strong></div>
+      <div class="m"><small>Humedad DHT11</small><strong id="v-hum">-- %</strong></div>
+      <div class="m"><small>Posicion X / Rumbo</small><strong id="v-pos">0 cm / 0&deg;</strong></div>
+      <div class="m"><small>Evasiones / RSSI</small><strong id="v-evas">0 / -- dBm</strong></div>
+    </div>
+    <div class="row">
+      <button class="primary" onclick="sendCmd('START')">START</button>
+      <button class="danger" onclick="sendCmd('STOP')">STOP</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <label>Meta (cm):</label><input id="i-goal" type="number" min="20" max="1000" value="150">
+      <button onclick="sendCmd('SET_GOAL')">Aplicar</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <label>Velocidad (%):</label><input id="i-speed" type="number" min="30" max="100" value="90">
+      <button onclick="sendCmd('SET_SPEED')">Aplicar</button>
+    </div>
+    <div id="sim-box" style="display:none;margin-top:12px;padding-top:10px;border-top:1px solid var(--line)">
+      <small style="color:var(--mut);display:block;margin-bottom:6px">Pruebas de desconexion (simulador):</small>
+      <div class="row">
+        <button onclick="toggleFault('sonar')">HC-SR04 ON/OFF</button>
+        <button onclick="toggleFault('dht')">DHT11 ON/OFF</button>
+      </div>
+    </div>
+  </div>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+let rover, obs, goal, trail, simSonar = true, simDht = true;
 
-  <script>
-    let lastState = null;
-    let lastOnline = null;
-    let lastEvasiones = 0;
-    let lastY = 0;
-    let latestData = {
-      x_cm: 0, progreso_cm: 0, meta_cm: {{ meta_inicial }}, heading_deg: 0,
-      distance_cm: 50, state: "DESCONECTADO", online: false, alarma: false
-    };
+function init3D() {
+  const el = $("viewport");
+  if (typeof THREE === "undefined") { el.innerHTML = "<p style='padding:14px;color:#8b949e'>Sin internet para Three.js (controles activos).</p>"; return; }
+  const scene = new THREE.Scene();
+  const cam = new THREE.PerspectiveCamera(50, el.clientWidth / el.clientHeight, 1, 1000);
+  cam.position.set(0, 140, 130); cam.lookAt(0, 0, -60);
+  const ren = new THREE.WebGLRenderer({ antialias: true });
+  ren.setSize(el.clientWidth, el.clientHeight); el.appendChild(ren.domElement);
 
-    let trail = [{x: 0, y: 0}];
-    let obstacles = [];
+  scene.add(new THREE.AmbientLight(0xffffff, 0.7));
+  const dl = new THREE.DirectionalLight(0xffffff, 0.8); dl.position.set(60, 120, 60); scene.add(dl);
+  scene.add(new THREE.GridHelper(300, 30, 0x30363d, 0x1b222c));
 
-    function addLog(msg) {
-      const box = document.getElementById('logBox');
-      const now = new Date().toTimeString().slice(0, 8);
-      const line = document.createElement('div');
-      line.innerHTML = `<span class="t">[${now}]</span>${msg}`;
-      box.appendChild(line);
-      box.scrollTop = box.scrollHeight;
-      if (box.children.length > 40) box.removeChild(box.firstChild);
-    }
+  rover = new THREE.Mesh(new THREE.BoxGeometry(13, 8, 22), new THREE.MeshStandardMaterial({ color: 0x58a6ff }));
+  rover.position.set(0, 4, 0); scene.add(rover);
+  obs = new THREE.Mesh(new THREE.BoxGeometry(20, 16, 20), new THREE.MeshStandardMaterial({ color: 0xf85149 }));
+  obs.visible = false; scene.add(obs);
+  goal = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(-80,.5,-150), new THREE.Vector3(80,.5,-150)]), new THREE.LineBasicMaterial({ color: 0x2ea043 }));
+  scene.add(goal);
+  trail = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: 0x7ee787 }));
+  scene.add(trail);
+  (function loop(){ requestAnimationFrame(loop); ren.render(scene, cam); })();
+}
 
-    function clearMap() {
-      trail = [{x: Number(latestData.x_cm) || 0, y: Number(latestData.progreso_cm) || 0}];
-      obstacles = [];
-      drawMap(latestData);
-    }
+const badge = (id, txt, cls) => { $(id).textContent = txt; $(id).className = "badge " + cls; };
 
-    function drawMap(d) {
-      const canvas = document.getElementById('navMap');
-      const rect = canvas.getBoundingClientRect();
-      const dpr = window.devicePixelRatio || 1;
+async function post(url, body) {
+  const r = await fetch(url, { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body) });
+  const d = await r.json();
+  if (!r.ok) alert("Error: " + (d.error || "Solicitud rechazada"));
+}
 
-      if (canvas.width !== Math.round(rect.width * dpr) || canvas.height !== Math.round(rect.height * dpr)) {
-        canvas.width = Math.round(rect.width * dpr);
-        canvas.height = Math.round(rect.height * dpr);
-      }
+function sendCmd(action) {
+  const b = { action };
+  if (action === "SET_GOAL") b.meta_cm = $("i-goal").value;
+  if (action === "SET_SPEED") b.speed_pct = $("i-speed").value;
+  post("/api/command", b);
+}
 
-      const ctx = canvas.getContext('2d');
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+const toggleFault = s => post("/api/sim/fault", { sensor: s, ok: s === "sonar" ? !simSonar : !simDht });
 
-      const w = rect.width;
-      const h = rect.height;
-      ctx.clearRect(0, 0, w, h);
-
-      const padTop = 36, padBottom = 34, padLeft = 48, padRight = 24;
-      const usableW = w - padLeft - padRight;
-      const usableH = h - padTop - padBottom;
-
-      const metaY = Math.max(40, Number(d.meta_cm) || 150);
-      const maxXNeeded = Math.max(
-        60,
-        ...trail.map(p => Math.abs(p.x) + 25),
-        ...obstacles.map(o => Math.abs(o.x) + 25)
-      );
-
-      const pxPerCm = Math.min(usableH / metaY, usableW / (maxXNeeded * 2));
-      const originX = padLeft + usableW / 2;
-      const originY = h - padBottom;
-
-      const toX = x => originX + x * pxPerCm;
-      const toY = y => originY - y * pxPerCm;
-
-      // 1. Cuadrícula en cm
-      const step = metaY <= 200 ? 25 : (metaY <= 450 ? 50 : 100);
-      ctx.strokeStyle = '#1b1f26';
-      ctx.lineWidth = 1;
-      ctx.font = '10px Consolas, monospace';
-      ctx.fillStyle = '#5f6875';
-
-      for (let y = 0; y <= metaY + step; y += step) {
-        const sy = toY(y);
-        if (sy < padTop - 10) break;
-        ctx.beginPath();
-        ctx.moveTo(padLeft, sy);
-        ctx.lineTo(w - padRight, sy);
-        ctx.stroke();
-        ctx.textAlign = 'right';
-        ctx.fillText(y + 'cm', padLeft - 6, sy + 3);
-      }
-
-      const maxGridX = Math.ceil((usableW / 2) / (step * pxPerCm)) * step;
-      for (let x = -maxGridX; x <= maxGridX; x += step) {
-        const sx = toX(x);
-        if (sx < padLeft || sx > w - padRight) continue;
-        ctx.beginPath();
-        ctx.moveTo(sx, padTop);
-        ctx.lineTo(sx, originY);
-        ctx.stroke();
-      }
-
-      // 2. Ruta directa ideal
-      ctx.save();
-      ctx.setLineDash([5, 5]);
-      ctx.strokeStyle = '#47505e';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.moveTo(toX(0), toY(0));
-      ctx.lineTo(toX(0), toY(metaY));
-      ctx.stroke();
-      ctx.restore();
-
-      // 3. Inicio
-      ctx.fillStyle = '#8a92a0';
-      ctx.beginPath();
-      ctx.arc(toX(0), toY(0), 4, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.textAlign = 'center';
-      ctx.fillText('INICIO (0,0)', toX(0), toY(0) + 16);
-
-      // 4. Meta
-      const gx = toX(0), gy = toY(metaY);
-      ctx.strokeStyle = '#38bdf8';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.arc(gx, gy, 8, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.moveTo(gx - 12, gy); ctx.lineTo(gx + 12, gy);
-      ctx.moveTo(gx, gy - 12); ctx.lineTo(gx, gy + 12);
-      ctx.stroke();
-      ctx.fillStyle = '#38bdf8';
-      ctx.font = 'bold 11px Consolas, monospace';
-      ctx.fillText(`META (${metaY} cm)`, gx, gy - 15);
-
-      // 5. Obstáculos
-      obstacles.forEach((o, idx) => {
-        const ox = toX(o.x);
-        const oy = toY(o.y);
-        const bw = Math.max(18, 16 * pxPerCm);
-        const bh = Math.max(12, 12 * pxPerCm);
-
-        ctx.fillStyle = 'rgba(239, 68, 68, 0.22)';
-        ctx.strokeStyle = '#ef4444';
-        ctx.lineWidth = 1.5;
-        ctx.fillRect(ox - bw / 2, oy - bh / 2, bw, bh);
-        ctx.strokeRect(ox - bw / 2, oy - bh / 2, bw, bh);
-
-        ctx.fillStyle = '#fca5a5';
-        ctx.font = 'bold 10px Consolas, monospace';
-        ctx.textAlign = 'center';
-        ctx.fillText('OBS ' + (idx + 1), ox, oy + 3);
-      });
-
-      // 6. Trayectoria recorrida
-      if (trail.length > 1) {
-        ctx.strokeStyle = '#22c55e';
-        ctx.lineWidth = 2.5;
-        ctx.lineJoin = 'round';
-        ctx.beginPath();
-        ctx.moveTo(toX(trail[0].x), toY(trail[0].y));
-        for (let i = 1; i < trail.length; i++) {
-          ctx.lineTo(toX(trail[i].x), toY(trail[i].y));
+async function poll() {
+  try {
+    const d = await (await fetch("/api/status")).json();
+    badge("b-mode", "FUENTE: " + d.mode.toUpperCase(), "ok");
+    badge("b-link", d.connected ? "ENLACE: OK" : "ENLACE: SIN SENAL", d.connected ? "ok" : "err");
+    $("sim-box").style.display = d.mode === "sim" ? "block" : "none";
+    const t = d.telemetry;
+    if (t) {
+      simSonar = t.sonar_ok; simDht = t.dht_ok;
+      badge("b-state", "ESTADO: " + t.state, t.state === "META_ALCANZADA" ? "ok" : (t.state === "EVADIENDO" ? "warn" : ""));
+      badge("b-sonar", "HC-SR04: " + (t.sonar_ok ? "OK" : "DESCONECTADO"), t.sonar_ok ? "ok" : "err");
+      badge("b-dht", "DHT11: " + (t.dht_ok ? "OK" : "DESCONECTADO"), t.dht_ok ? "ok" : "err");
+      $("v-dist").textContent = t.sonar_ok ? t.distance_cm + " cm" : "OFF";
+      $("v-prog").textContent = t.progreso_cm + " / " + t.meta_cm + " cm";
+      $("v-temp").textContent = (t.dht_ok && t.temp_c !== null) ? t.temp_c + " °C" : "OFF";
+      $("v-hum").textContent = (t.dht_ok && t.hum_pct !== null) ? t.hum_pct + " %" : "OFF";
+      $("v-pos").textContent = t.x_cm + " cm / " + t.heading_deg + "°";
+      $("v-evas").textContent = t.evasiones + " / " + t.rssi + " dBm";
+      if (rover) {
+        rover.position.set(t.x_cm, 4, -t.progreso_cm);
+        rover.rotation.y = -(t.heading_deg * Math.PI) / 180;
+        goal.position.z = -(t.meta_cm - 150);
+        obs.visible = t.obs_x !== null && t.obs_y !== null;
+        if (obs.visible) obs.position.set(t.obs_x, 8, -t.obs_y);
+        if (d.trail.length > 1) {
+          trail.geometry.dispose();
+          trail.geometry = new THREE.BufferGeometry().setFromPoints(d.trail.map(p => new THREE.Vector3(p.x, 1, -p.y)));
         }
-        ctx.stroke();
-      }
-
-      // 7. Carrito + cono ultrasónico
-      const rx = toX(Number(d.x_cm) || 0);
-      const ry = toY(Number(d.progreso_cm) || 0);
-      const rad = (Number(d.heading_deg) || 0) * Math.PI / 180;
-
-      ctx.save();
-      ctx.translate(rx, ry);
-      ctx.rotate(rad);
-
-      const coneLen = Math.min(55, Math.max(10, Number(d.distance_cm) || 30)) * pxPerCm;
-      ctx.fillStyle = d.alarma ? 'rgba(239, 68, 68, 0.28)' : 'rgba(56, 189, 248, 0.14)';
-      ctx.beginPath();
-      ctx.moveTo(0, -8);
-      ctx.lineTo(-coneLen * 0.28, -8 - coneLen);
-      ctx.lineTo(coneLen * 0.28, -8 - coneLen);
-      ctx.closePath();
-      ctx.fill();
-
-      ctx.fillStyle = d.state === 'META_ALCANZADA' ? '#22c55e' : (d.alarma ? '#ef4444' : '#e4e7ec');
-      ctx.strokeStyle = '#0d0f12';
-      ctx.lineWidth = 1.5;
-      ctx.fillRect(-8, -10, 16, 20);
-      ctx.strokeRect(-8, -10, 16, 20);
-
-      ctx.fillStyle = '#0d0f12';
-      ctx.beginPath();
-      ctx.moveTo(0, -8);
-      ctx.lineTo(-4, -2);
-      ctx.lineTo(4, -2);
-      ctx.closePath();
-      ctx.fill();
-
-      ctx.restore();
-    }
-
-    async function refresh() {
-      try {
-        const res = await fetch('/api/status');
-        const d = await res.json();
-        latestData = d;
-
-        const connBox = document.getElementById('connBox');
-        const connText = document.getElementById('connText');
-        if (d.online) {
-          connBox.className = 'conn-indicator online';
-          connText.textContent = 'EN LÍNEA';
-        } else {
-          connBox.className = 'conn-indicator offline';
-          connText.textContent = 'DESCONECTADO';
-        }
-
-        const alarmBanner = document.getElementById('alarmBanner');
-        if (d.alarma) {
-          alarmBanner.className = 'alarm-banner active';
-          alarmBanner.textContent = `ALARMA: OBSTÁCULO A ${Number(d.distance_cm).toFixed(1)} cm (UMBRAL ${d.umbral_alarma_cm} cm) · RODEANDO`;
-        } else {
-          alarmBanner.className = 'alarm-banner';
-        }
-
-        document.getElementById('modeLabel').textContent = 'MODO: ' + d.mode;
-        document.getElementById('btnSim').className = d.mode === 'SIMULADO' ? 'active' : '';
-        document.getElementById('btnReal').className = d.mode === 'REAL' ? 'active' : '';
-
-        document.getElementById('mState').textContent = d.state;
-        document.getElementById('mDist').textContent = Number(d.distance_cm).toFixed(1) + ' cm';
-        document.getElementById('mEv').textContent = d.evasiones;
-        document.getElementById('mRssi').textContent = d.rssi + ' dBm';
-        document.getElementById('coordLabel').textContent =
-          `X: ${Number(d.x_cm).toFixed(1)} · Y: ${Number(d.progreso_cm).toFixed(1)} cm`;
-
-        const pct = d.meta_cm > 0 ? Math.min(100, Math.round((d.progreso_cm / d.meta_cm) * 100)) : 0;
-        document.getElementById('mProg').textContent = `${Number(d.progreso_cm).toFixed(1)} / ${Number(d.meta_cm).toFixed(1)} cm (${pct}%)`;
-        document.getElementById('progBar').style.width = pct + '%';
-
-        if (d.progreso_cm < lastY - 10 || d.evasiones < lastEvasiones) {
-          trail = [{x: 0, y: 0}];
-          obstacles = [];
-        }
-
-        const lastPt = trail[trail.length - 1];
-        if (Math.hypot(d.x_cm - lastPt.x, d.progreso_cm - lastPt.y) >= 1.0) {
-          trail.push({x: d.x_cm, y: d.progreso_cm});
-        }
-
-        if (d.evasiones > lastEvasiones && d.obs_x !== null && d.obs_y !== null) {
-          obstacles.push({x: d.obs_x, y: d.obs_y});
-          addLog(`Obstáculo en (${d.obs_x}, ${d.obs_y}) cm -> Rodeando`);
-        }
-
-        lastY = d.progreso_cm;
-        lastEvasiones = d.evasiones;
-
-        if (lastOnline !== d.online) {
-          addLog(d.online ? 'Enlace establecido: EN LÍNEA' : 'Sin señal: DESCONECTADO');
-          lastOnline = d.online;
-        }
-        if (lastState !== d.state) {
-          addLog('Estado FSM -> ' + d.state);
-          lastState = d.state;
-        }
-
-        drawMap(d);
-      } catch (e) {
-        document.getElementById('connBox').className = 'conn-indicator offline';
-        document.getElementById('connText').textContent = 'DESCONECTADO';
       }
     }
+    $("alerts").textContent = d.alerts.join(" | ");
+    $("logs").innerHTML = d.logs.map(l => "<div>" + l + "</div>").join("");
+  } catch (e) { badge("b-link", "SERVIDOR OFF", "err"); }
+}
 
-    async function sendCmd(action) {
-      await fetch('/api/command', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({action})
-      });
-      addLog('Comando enviado -> ' + action);
-    }
-
-    async function setGoal() {
-      const meta_cm = parseFloat(document.getElementById('goalInput').value);
-      const res = await fetch('/api/command', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({action: 'SET_GOAL', meta_cm})
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        addLog('ERROR: ' + (data.error || 'Meta inválida'));
-        return;
-      }
-      trail = [{x: 0, y: 0}];
-      obstacles = [];
-      lastEvasiones = 0;
-      lastY = 0;
-      addLog(`Nueva meta fijada: ${meta_cm} cm`);
-    }
-
-    async function switchMode(mode) {
-      trail = [{x: 0, y: 0}];
-      obstacles = [];
-      lastEvasiones = 0;
-      lastY = 0;
-      await fetch('/api/mode', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({mode})
-      });
-      addLog('Fuente cambiada a -> ' + (mode === 'real' ? 'ESP32 REAL' : 'SIMULADO'));
-    }
-
-    window.addEventListener('resize', () => drawMap(latestData));
-    setInterval(refresh, 250);
-    refresh();
-  </script>
-</body>
-</html>
+init3D(); poll(); setInterval(poll, 350);
+</script>
+</body></html>
 """
+
+app = Flask(__name__)
+cfg = load_config("config.json")
+
+
+def build_source(mode):
+    if mode == "sim":
+        return SimulatedRoverSource()
+    if mode == "mqtt":
+        return MQTTRoverSource(
+            cfg["mqtt_broker"], cfg["mqtt_port"], cfg["mqtt_client_id"],
+            cfg["topic_telemetry"], cfg["topic_command"],
+        )
+    raise ValorInvalidoError(f"Modo desconocido: {mode}")
+
+
+monitor = RoverMonitor(build_source(cfg["mode"]), cfg)
+monitor.start()
+atexit.register(monitor.stop)
 
 
 @app.route("/")
 def index():
-    return render_template_string(HTML_PAGE, meta_inicial=int(CONFIG["meta_cm"]))
+    return render_template_string(HTML_PAGE)
 
 
 @app.route("/api/status")
 def api_status():
-    return jsonify(monitor.get_snapshot())
+    return jsonify(monitor.snapshot())
 
 
 @app.route("/api/command", methods=["POST"])
 def api_command():
-    body = request.get_json(force=True)
+    d = request.get_json(silent=True) or {}
     try:
-        cmd = RoverCommand(
-            action=body.get("action", "STOP"),
-            meta_cm=body.get("meta_cm", CONFIG["meta_cm"]),
-            speed_pct=body.get("speed_pct", 75),
-        )
-        monitor.send_command(cmd)
-        return jsonify({"ok": True})
-    except (ValorInvalidoError, ValueError, TypeError) as err:
-        return jsonify({"ok": False, "error": str(err)}), 400
+        cmd = monitor.send_command(d.get("action", ""), d.get("meta_cm"), d.get("speed_pct"))
+        return jsonify({"ok": True, "command": cmd.to_payload()})
+    except ValorInvalidoError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    except DesconexionError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 503
 
 
 @app.route("/api/mode", methods=["POST"])
 def api_mode():
-    mode = request.get_json(force=True).get("mode", "sim")
-    if mode == "real":
-        monitor.set_source(MqttRoverSource(MQTT_BROKER, MQTT_PORT))
-    else:
-        monitor.set_source(SimulatedRoverSource(meta_cm=float(CONFIG["meta_cm"])))
-    return jsonify({"ok": True, "mode": mode})
+    mode = str((request.get_json(silent=True) or {}).get("mode", "")).lower()
+    try:
+        monitor.switch_source(build_source(mode))
+        return jsonify({"ok": True, "mode": mode})
+    except (ValorInvalidoError, ConfiguracionError, DesconexionError) as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+
+@app.route("/api/sim/fault", methods=["POST"])
+def api_sim_fault():
+    if not isinstance(monitor.source, SimulatedRoverSource):
+        return jsonify({"ok": False, "error": "Disponible solo en modo simulador"}), 400
+    d = request.get_json(silent=True) or {}
+    try:
+        monitor.source.set_sensor_health(str(d.get("sensor", "")), bool(d.get("ok", True)))
+        return jsonify({"ok": True})
+    except ValorInvalidoError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
 
 
 if __name__ == "__main__":
     try:
-        app.run(host="0.0.0.0", port=5000, debug=False)
-    finally:
-        monitor.shutdown()
+        app.run(host=cfg["web_host"], port=int(cfg["web_port"]), debug=False, use_reloader=False)
+    except RoverScanError as exc:
+        print("Error critico del servidor:", exc)
